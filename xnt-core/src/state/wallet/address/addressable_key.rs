@@ -354,10 +354,7 @@ impl SpendingKey {
     ///
     ///  - Logs a warning for any announcement targeted at this key that cannot
     ///    be decrypted.
-    pub(crate) fn scan_for_announced_utxos(
-        &self,
-        tx_kernel: &TransactionKernel,
-    ) -> Vec<IncomingUtxo> {
+    pub fn scan_for_announced_utxos(&self, tx_kernel: &TransactionKernel) -> Vec<IncomingUtxo> {
         let receiver_identifier = self.receiver_identifier();
 
         // for all announcements
