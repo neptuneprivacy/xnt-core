@@ -333,6 +333,12 @@ pub struct dCTIDHSpendingKey {
     /// be derived fresh and never round-tripped through serde.
     #[serde(skip)]
     legacy: bool,
+
+    /// Cached hash of the lock script. Derived from `unlock_key_preimage`;
+    /// cached because building and hashing the lock-script program is
+    /// expensive.
+    #[serde(skip)]
+    lock_script_hash: Digest,
 }
 
 impl<'de> serde::de::Deserialize<'de> for dCTIDHSpendingKey {
@@ -498,7 +504,9 @@ impl dCTIDHSpendingKey {
             receiver_preimage,
             unlock_key_preimage,
             legacy: false,
+            lock_script_hash: Digest::default(),
         }
+        .with_cached_lock_script_hash()
     }
 
     /// Derive the spending key that pre-v0.3 releases derived for `seed`. Used
@@ -523,7 +531,9 @@ impl dCTIDHSpendingKey {
             receiver_preimage,
             unlock_key_preimage: receiver_preimage,
             legacy: true,
+            lock_script_hash: Digest::default(),
         }
+        .with_cached_lock_script_hash()
     }
 
     /// The address that releases before v0.3 handed out for this key, with
@@ -559,7 +569,9 @@ impl dCTIDHSpendingKey {
             receiver_preimage,
             unlock_key_preimage: receiver_preimage,
             legacy: false,
+            lock_script_hash: Digest::default(),
         }
+        .with_cached_lock_script_hash()
     }
 
     /// Build a key from an existing secret key. Fails unless the secret key
@@ -687,6 +699,17 @@ impl dCTIDHSpendingKey {
 
     pub fn lock_script_and_witness(&self) -> LockScriptAndWitness {
         LockScriptAndWitness::standard_hash_lock_from_preimage(self.unlock_key_preimage)
+    }
+
+    /// The hash of this key's lock script. Cached; see the `lock_script_hash`
+    /// field.
+    pub fn lock_script_hash(&self) -> Digest {
+        self.lock_script_hash
+    }
+
+    fn with_cached_lock_script_hash(mut self) -> Self {
+        self.lock_script_hash = self.lock_script_and_witness().program.hash();
+        self
     }
 }
 

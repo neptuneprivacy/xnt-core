@@ -365,6 +365,36 @@ pub trait RPC {
     /// index.
     async fn latest_address(token: auth::Token, key_type: KeyType) -> RpcResult<ReceivingAddress>;
 
+    /// Return the address of the specified type at the given derivation index.
+    ///
+    /// If `record` is false, this is a lookup only. It does not add a new key
+    /// to the wallet, and does not change the derivation index. The wallet
+    /// does not recognize UTXOs sent to an address that is not below the
+    /// derivation index.
+    ///
+    /// If `record` is true, the derivation index is raised to just beyond
+    /// `index` unless it is there already, so that the wallet recognizes UTXOs
+    /// sent to the address. The keys of all indices below are added to the
+    /// wallet along with it. One call adds at most 1 000 000 keys, or 10 000
+    /// dCTIDH keys.
+    async fn nth_receiving_address(
+        token: auth::Token,
+        key_type: KeyType,
+        index: u64,
+        record: bool,
+    ) -> RpcResult<ReceivingAddress>;
+
+    /// Return the key type and derivation index of the given address, or
+    /// `None` if the wallet has not generated that address. A subaddress has
+    /// the key type and derivation index of its base address.
+    ///
+    /// Does not add a new key to the wallet, and does not change the
+    /// derivation index.
+    async fn address_index(
+        token: auth::Token,
+        address: ReceivingAddress,
+    ) -> RpcResult<Option<(KeyType, u64)>>;
+
     /// Returns info about the peers we are connected to
     ///
     /// return value will be None if wallet has not received any incoming funds.
@@ -2050,7 +2080,8 @@ pub trait RPC {
     ///  - `num_inputs` -- the number of inputs to consolidate. Defaults to the
     ///    node's `--num-consolidation-inputs` setting.
     ///  - `to_address` -- set to consolidate the UTXOs to the given address as
-    ///    opposed to the node's own Generation address at derivation index 0.
+    ///    opposed to the next unused viewing address key of the node's own
+    ///    wallet.
     ///
     /// Returns the number of inputs consumed by the consolidation transaction.
     async fn consolidate(
@@ -2622,6 +2653,44 @@ impl RPC for NeptuneRPCServer {
             .wallet_state
             .nth_spending_key(key_type, index)
             .to_address())
+    }
+
+    // documented in trait. do not add doc-comment.
+    async fn nth_receiving_address(
+        mut self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+        key_type: KeyType,
+        index: u64,
+        record: bool,
+    ) -> RpcResult<ReceivingAddress> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        Ok(self
+            .state
+            .api_mut()
+            .wallet_mut()
+            .nth_receiving_address(key_type, index, record)
+            .await?)
+    }
+
+    // documented in trait. do not add doc-comment.
+    async fn address_index(
+        self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+        address: ReceivingAddress,
+    ) -> RpcResult<Option<(KeyType, u64)>> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        Ok(self
+            .state
+            .lock_guard()
+            .await
+            .wallet_state
+            .find_derivation_index_for_address(&address))
     }
 
     // documented in trait. do not add doc-comment.
@@ -5300,6 +5369,174 @@ mod tests {
     }
 
     #[apply(shared_tokio_runtime)]
+    async fn nth_receiving_address_looks_up_or_records() {
+        let rpc_server = test_rpc_server(
+            WalletEntropy::new_random(),
+            2,
+            cli_args::Args::default_with_network(Network::Main),
+        )
+        .await;
+        let token = cookie_token(&rpc_server).await;
+        let key_counter = |key_type: KeyType| {
+            let state = rpc_server.state.clone();
+            async move {
+                state
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .spending_key_counter(key_type)
+            }
+        };
+        let nth_address = |key_type: KeyType, index: u64, record: bool| {
+            rpc_server.clone().nth_receiving_address(
+                context::current(),
+                token,
+                key_type,
+                index,
+                record,
+            )
+        };
+        let index_of = |address: ReceivingAddress| {
+            rpc_server
+                .clone()
+                .address_index(context::current(), token, address)
+        };
+
+        for key_type in KeyType::iter() {
+            // Addresses that the wallet has handed out.
+            let mut generated = vec![];
+            for _ in 0..2 {
+                let index = key_counter(key_type).await;
+                let address = rpc_server
+                    .clone()
+                    .next_receiving_address(context::current(), token, key_type)
+                    .await
+                    .unwrap();
+                generated.push((index, address));
+            }
+            let counter = key_counter(key_type).await;
+            for (index, address) in generated {
+                for record in [false, true] {
+                    assert_eq!(
+                        address,
+                        nth_address(key_type, index, record).await.unwrap(),
+                        "{key_type} key {index}, record: {record}"
+                    );
+                }
+            }
+            assert_eq!(counter, key_counter(key_type).await);
+
+            // Looking up an address beyond the counter records nothing.
+            let last_index = counter + 3;
+            let expected = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(key_type, last_index)
+                .to_address();
+            let looked_up = nth_address(key_type, last_index, false).await.unwrap();
+            assert_eq!(expected, looked_up);
+            nth_address(key_type, u64::MAX, false).await.unwrap();
+            assert_eq!(counter, key_counter(key_type).await);
+            assert_eq!(None, index_of(looked_up).await.unwrap());
+
+            // Recording it raises the counter to just beyond its index, which
+            // makes all addresses up to it the wallet's own.
+            let recorded = nth_address(key_type, last_index, true).await.unwrap();
+            assert_eq!(expected, recorded);
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+            for index in counter..=last_index {
+                let address = nth_address(key_type, index, false).await.unwrap();
+                assert_eq!(
+                    Some((key_type.base_type(), index)),
+                    index_of(address).await.unwrap(),
+                    "{key_type} key {index}"
+                );
+            }
+
+            // Recording an address below the counter changes nothing.
+            nth_address(key_type, 0, true).await.unwrap();
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+
+            // Too many keys to record at once.
+            let refused = nth_address(key_type, u64::MAX, true).await;
+            assert!(
+                matches!(refused, Err(RpcError::WalletError(_))),
+                "{key_type} key must be refused, got {refused:?}"
+            );
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn address_index_is_the_index_that_nth_receiving_address_takes() {
+        let rpc_server = test_rpc_server(
+            WalletEntropy::new_random(),
+            2,
+            cli_args::Args::default_with_network(Network::Main),
+        )
+        .await;
+        let token = cookie_token(&rpc_server).await;
+
+        for key_type in KeyType::all_types() {
+            for _ in 0..2 {
+                rpc_server
+                    .clone()
+                    .next_receiving_address(context::current(), token, key_type)
+                    .await
+                    .unwrap();
+            }
+            let counter = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .spending_key_counter(key_type);
+
+            for index in 0..counter {
+                let address = rpc_server
+                    .clone()
+                    .nth_receiving_address(context::current(), token, key_type, index, false)
+                    .await
+                    .unwrap();
+                let found = rpc_server
+                    .clone()
+                    .address_index(context::current(), token, address)
+                    .await
+                    .unwrap();
+                assert_eq!(Some((key_type.base_type(), index)), found);
+            }
+
+            // Not generated by this wallet.
+            let not_generated = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(key_type, counter)
+                .to_address();
+            let not_found = rpc_server
+                .clone()
+                .address_index(context::current(), token, not_generated)
+                .await
+                .unwrap();
+            assert_eq!(None, not_found);
+
+            assert_eq!(
+                counter,
+                rpc_server
+                    .state
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .spending_key_counter(key_type),
+                "{key_type} key counter must be unchanged"
+            );
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
     async fn latest_address_and_get_new_address_are_consistent() {
         let rpc_server = test_rpc_server(
             WalletEntropy::new_random(),
@@ -7556,6 +7793,159 @@ mod tests {
         use crate::application::rpc::server::error::RpcError;
         use crate::tests::shared::blocks::mine_block_to_wallet_invalid_block_proof;
 
+        /// Change sent to the next viewing address key is recognized from its
+        /// on-chain announcement once confirmed, and can be spent again.
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn change_to_viewing_address_is_received_and_spendable() -> Result<()> {
+            let network = Network::Main;
+            let cli_args = cli_args::Args {
+                tx_proving_capability: Some(TxProvingCapability::ProofCollection),
+                network,
+                ..Default::default()
+            };
+            let alice_wallet = WalletEntropy::new_random();
+            let mut alice = test_rpc_server(alice_wallet.clone(), 2, cli_args).await;
+            let token = cookie_token(&alice).await;
+
+            let genesis_block = Block::genesis(network);
+            let (block1, composer_expected_utxos) = make_mock_block(
+                &genesis_block,
+                None,
+                alice_wallet.nth_generation_spending_key(0),
+                Default::default(),
+                network,
+            )
+            .await;
+            alice
+                .state
+                .set_new_self_composed_tip(block1.clone(), composer_expected_utxos)
+                .await?;
+
+            let external_output = |amount| -> OutputFormat {
+                let address = WalletEntropy::new_random()
+                    .nth_generation_spending_key(0)
+                    .to_address();
+                (address.into(), amount, UtxoNotificationMedium::OnChain).into()
+            };
+            let viewing_key_counter = |server: &NeptuneRPCServer| {
+                let state = server.state.clone();
+                async move {
+                    state
+                        .lock_guard()
+                        .await
+                        .wallet_state
+                        .spending_key_counter(KeyType::ViewingAddress)
+                }
+            };
+
+            // Index 0 is reserved when the wallet is created.
+            let change_index = viewing_key_counter(&alice).await;
+            assert_eq!(1, change_index);
+
+            // Pay 5 out of the liquid composer reward with a fee of 1; the rest
+            // is change to the next viewing address key.
+            let fee = NativeCurrencyAmount::coins(1);
+            let tx_artifacts = alice
+                .clone()
+                .send(
+                    context::current(),
+                    token,
+                    vec![external_output(NativeCurrencyAmount::coins(5))],
+                    ChangePolicy::recover_to_next_unused_viewing_key_onchain(),
+                    fee,
+                    0,
+                    None,
+                )
+                .await?;
+            assert_eq!(change_index + 1, viewing_key_counter(&alice).await);
+
+            let change_key = alice
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(KeyType::ViewingAddress, change_index);
+            let change_lock_script_hash = change_key.lock_script_hash();
+            let change_outputs = tx_artifacts
+                .details()
+                .tx_outputs
+                .iter()
+                .filter(|output| output.is_change())
+                .collect_vec();
+            assert_eq!(1, change_outputs.len());
+            assert_eq!(
+                change_lock_script_hash,
+                change_outputs[0].utxo().lock_script_hash()
+            );
+            let spent: NativeCurrencyAmount = tx_artifacts
+                .details()
+                .tx_inputs
+                .iter()
+                .map(|input| input.utxo.get_native_currency_amount())
+                .sum();
+            let change_amount = change_outputs[0].utxo().get_native_currency_amount();
+            assert_eq!(spent, change_amount + NativeCurrencyAmount::coins(5) + fee);
+
+            // On-chain change is not an expected UTXO, so once confirmed it can
+            // only be recognized by scanning its announcement.
+            let block2 =
+                invalid_block_with_transaction(&block1, tx_artifacts.transaction.clone().into());
+            alice.state.set_new_tip(block2.clone()).await?;
+            let balance = alice
+                .clone()
+                .confirmed_available_balance(context::current(), token)
+                .await?;
+            assert!(balance >= change_amount, "change must be part of balance");
+            let change_is_monitored = alice
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .wallet_db
+                .monitored_utxos()
+                .get_all()
+                .await
+                .iter()
+                .any(|mutxo| {
+                    mutxo.utxo.lock_script_hash() == change_lock_script_hash
+                        && mutxo.utxo.get_native_currency_amount() == change_amount
+                });
+            assert!(change_is_monitored, "change must be recognized");
+
+            // Spending the whole balance requires unlocking the viewing
+            // address lock.
+            let spending_tx_artifacts = alice
+                .clone()
+                .send(
+                    context::current(),
+                    token,
+                    vec![external_output(balance)],
+                    ChangePolicy::exact_change(),
+                    NativeCurrencyAmount::zero(),
+                    0,
+                    None,
+                )
+                .await?;
+            assert!(spending_tx_artifacts
+                .details()
+                .tx_inputs
+                .iter()
+                .any(|input| input.utxo.lock_script_hash() == change_lock_script_hash));
+
+            let block3 = invalid_block_with_transaction(
+                &block2,
+                spending_tx_artifacts.transaction.clone().into(),
+            );
+            alice.state.set_new_tip(block3).await?;
+            assert!(alice
+                .confirmed_available_balance(context::current(), token)
+                .await?
+                .is_zero());
+
+            Ok(())
+        }
+
         #[traced_test]
         #[apply(shared_tokio_runtime)]
         async fn send_to_many_n_outputs() {
@@ -7670,6 +8060,7 @@ mod tests {
             use crate::state::wallet::address::dctidh_address::{dCTIDHSpendingKey, dCTIDHSubAddress};
             use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
             use crate::state::wallet::address::symmetric_key::SymmetricKey;
+            use crate::state::wallet::address::viewing_address::ViewingAddressKey;
             use crate::state::wallet::address::SpendingKey;
 
             // sends a tx with two outputs: one self, one external.
@@ -7776,6 +8167,9 @@ mod tests {
                         }
                         dCTIDHSubAddress::new(addr, payment_id).unwrap().into()
                     }
+                    KeyType::ViewingAddress => ViewingAddressKey::from_seed(rng.random())
+                        .to_address()
+                        .into(),
                 };
                 let output1: OutputFormat = (
                     external_receiving_address.clone(),

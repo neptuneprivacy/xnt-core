@@ -160,6 +160,12 @@ pub enum RpcMethods {
     #[namespace(Namespace::Wallet)]
     GenerateSubaddress,
 
+    #[namespace(Namespace::Wallet)]
+    NthReceivingAddress,
+
+    #[namespace(Namespace::Wallet)]
+    AddressIndex,
+
     #[namespace(Namespace::Archival)]
     GetUtxosByReceiver,
 

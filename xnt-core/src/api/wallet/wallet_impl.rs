@@ -98,9 +98,6 @@ impl<'a> Wallet<'a> {
     /// because it requires much less space on the blockchain, which can also
     /// potentially lessen fees.
     ///
-    /// Note that by default `KeyType::Symmetric` is used for change outputs
-    /// and (composer) block rewards.
-    ///
     /// Be aware also that these considerations apply to each output `Utxo` of a
     /// transaction individually not the transaction as a whole.
     ///
@@ -138,9 +135,6 @@ impl<'a> Wallet<'a> {
     /// because it requires much less space on the blockchain, which can also
     /// potentially lessen fees.
     ///
-    /// Note that by default `KeyType::Symmetric` is used for change outputs
-    /// and (composer) block rewards.
-    ///
     /// Be aware also that these considerations apply to each output `Utxo` of a
     /// transaction individually not the transaction as a whole.
     ///
@@ -150,6 +144,44 @@ impl<'a> Wallet<'a> {
         key_type: KeyType,
     ) -> Result<ReceivingAddress, WalletError> {
         Ok(self.next_unused_spending_key(key_type).await?.to_address())
+    }
+
+    /// get the receiving address of the specified type at a derivation index
+    ///
+    /// If `record` is false this is a lookup only: no key is added to the
+    /// wallet and the derivation counter is left as it is.
+    ///
+    /// If `record` is true the derivation counter is raised to just beyond
+    /// the index, unless it is there already, and the wallet state is
+    /// persisted. The keys of all indices below are added to the wallet along
+    /// with it. One call adds at most 1 000 000 keys, or 10 000 dCTIDH keys.
+    ///
+    /// # important! read or risk losing funds!!!
+    ///
+    /// The wallet only recognizes funds sent to an address below the
+    /// derivation counter. Do not hand out an address that was only looked up
+    /// unless its index is below the counter.
+    pub async fn nth_receiving_address(
+        &mut self,
+        key_type: KeyType,
+        index: u64,
+        record: bool,
+    ) -> Result<ReceivingAddress, WalletError> {
+        let (key, is_recorded) =
+            state_lock_call_async!(&self.state_lock, worker::nth_spending_key, key_type, index)
+                .await;
+
+        if record && !is_recorded {
+            state_lock_call_mut_async!(
+                &mut self.state_lock,
+                worker::record_spending_keys_up_to,
+                key_type,
+                index
+            )
+            .await?;
+        }
+
+        Ok(key.to_address())
     }
 
     /// get wallet balances as of timestamp
@@ -200,6 +232,64 @@ mod worker {
         gsm.persist_wallet().await?;
 
         Ok(address)
+    }
+
+    /// The most keys of a type that are recorded at once. The wallet is locked
+    /// while they are derived.
+    fn max_keys_recorded_at_once(key_type: KeyType) -> u64 {
+        match key_type {
+            // Deriving a dCTIDH key takes about a hundred times as long as
+            // deriving a key of another type.
+            KeyType::dCTIDH | KeyType::dCTIDHSubAddr => 10_000,
+            KeyType::Generation
+            | KeyType::GenerationSubAddr
+            | KeyType::Symmetric
+            | KeyType::ViewingAddress => 1_000_000,
+        }
+    }
+
+    /// The key, and whether its derivation index is below the counter.
+    // Async because it is called through `state_lock_call_async`.
+    #[expect(clippy::unused_async)]
+    pub async fn nth_spending_key(
+        gs: &GlobalState,
+        key_type: KeyType,
+        index: u64,
+    ) -> (SpendingKey, bool) {
+        let is_recorded = index < gs.wallet_state.spending_key_counter(key_type);
+
+        (
+            gs.wallet_state.nth_spending_key(key_type, index),
+            is_recorded,
+        )
+    }
+
+    pub async fn record_spending_keys_up_to(
+        gsm: &mut GlobalState,
+        key_type: KeyType,
+        index: u64,
+    ) -> Result<(), WalletError> {
+        let counter = gsm.wallet_state.spending_key_counter(key_type);
+        if index < counter {
+            return Ok(());
+        }
+
+        let limit = max_keys_recorded_at_once(key_type);
+        if index - counter >= limit {
+            return Err(WalletError::Failed(format!(
+                "Cannot record {key_type} key {index}: it is more than {limit} keys beyond the \
+                {counter} keys that have been derived"
+            )));
+        }
+
+        gsm.wallet_state
+            .bump_derivation_counter(key_type, index)
+            .await;
+
+        // persist wallet state to disk
+        gsm.persist_wallet().await?;
+
+        Ok(())
     }
 
     pub async fn balances(gs: &GlobalState, timestamp: Timestamp) -> WalletBalances {

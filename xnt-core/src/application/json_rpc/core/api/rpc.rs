@@ -518,6 +518,25 @@ pub trait RpcApi: Sync + Send {
         request: GenerateSubaddressRequest,
     ) -> RpcResult<GenerateSubaddressResponse>;
 
+    async fn nth_receiving_address(
+        &self,
+        request: NthReceivingAddressRequest,
+    ) -> RpcResult<NthReceivingAddressResponse> {
+        self.nth_receiving_address_call(request).await
+    }
+    async fn nth_receiving_address_call(
+        &self,
+        request: NthReceivingAddressRequest,
+    ) -> RpcResult<NthReceivingAddressResponse>;
+
+    async fn address_index(&self, request: AddressIndexRequest) -> RpcResult<AddressIndexResponse> {
+        self.address_index_call(request).await
+    }
+    async fn address_index_call(
+        &self,
+        request: AddressIndexRequest,
+    ) -> RpcResult<AddressIndexResponse>;
+
     async fn get_utxos_by_receiver(
         &self,
         request: GetUtxosByReceiverRequest,

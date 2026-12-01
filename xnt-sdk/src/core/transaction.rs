@@ -283,6 +283,9 @@ impl TransactionBuilder {
                     ));
                 }
                 CoreSpendingKey::dCTIDH(dctidh_key) => dctidh_key.lock_script_and_witness(),
+                CoreSpendingKey::ViewingAddressKey(viewing_key) => {
+                    viewing_key.lock_script_and_witness()
+                }
             };
             let unlocked = UnlockedUtxo::unlock(
                 input.utxo.inner.clone(),

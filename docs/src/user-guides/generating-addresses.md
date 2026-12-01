@@ -2,7 +2,7 @@
 
 ## Generation Address
 
-Presently, Neptune has two types of addresses, Generation Addresses and Symmetric Addresses. The latter type is used internally for sending funds to the same client from which they originate, like with change and composer UTXOs. Generation addresses are the type you want for addresses that third parties can send funds to.
+Presently, Neptune has four types of addresses: Generation addresses, Symmetric addresses, dCTIDH addresses, and Viewing addresses; see [Keys and Addresses](../neptune-core/keys.md) for the differences. Generation addresses are the type you want for addresses that third parties can send funds to. The wallet uses Viewing addresses internally for sending funds to itself, like with change.
 
 A generation address looks like this:
 
@@ -53,7 +53,7 @@ To generate the *next* generation address without going through the dashboard, `
 
 ## Nth Address
 
-The previous two methods require a running node in order to read the derivation index and increment it. To generate a generation address with a given derivation address, run `> neptune-cli nth-receiving-address n` and replace `n` by the index.
+The previous two methods require a running node in order to read the derivation index and increment it. To generate a generation address with a given derivation index, run `> xnt-cli nth-receiving-address n generation` and replace `n` by the index. (The second argument is the key type; `dctidh` and `viewing_address` are also accepted. Add `--network <network>` for networks other than main net.)
 
 ## Premine Receiving Address
 

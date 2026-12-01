@@ -528,7 +528,7 @@ impl RpcApi for RpcServer {
                         .find_addressable_spending_key_for_utxo(&incoming.utxo);
                     let receiving_address = spending_key
                         .as_ref()
-                        .and_then(|key| key.clone().to_address().to_bech32m(network).ok());
+                        .and_then(|key| key.clone().to_address().to_display_bech32m(network).ok());
                     let receiver_identifier = spending_key
                         .as_ref()
                         .map(|key| key.receiver_identifier().value());
@@ -1020,6 +1020,9 @@ impl RpcApi for RpcServer {
 
         let mut history_rows = Vec::new();
 
+        // Encoding an address is expensive, and many rows can share one.
+        let mut receiving_addresses: HashMap<Digest, Option<String>> = HashMap::new();
+
         while let Some(mutxo) = stream.next().await {
             let Some(msmp) = mutxo.membership_proof_ref_for_block(tip_digest) else {
                 continue;
@@ -1055,11 +1058,15 @@ impl RpcApi for RpcServer {
                 continue;
             }
 
-            let receiving_address = state
-                .wallet_state
-                .get_all_known_addressable_spending_keys()
-                .find(|k| k.lock_script_hash() == lock_script_hash)
-                .and_then(|key| key.clone().to_address().to_bech32m(network).ok());
+            let receiving_address = receiving_addresses
+                .entry(lock_script_hash)
+                .or_insert_with(|| {
+                    state
+                        .wallet_state
+                        .find_addressable_spending_key_for_lock_script_hash(lock_script_hash)
+                        .and_then(|key| key.to_address().to_display_bech32m(network).ok())
+                })
+                .clone();
 
             history_rows.push(History {
                 leaf_index,
@@ -1204,6 +1211,7 @@ impl RpcApi for RpcServer {
                     ReceivingAddress::GenerationSubAddr(_) => "generation_subaddress".to_string(),
                     ReceivingAddress::dCTIDH(_) => "dctidh".to_string(),
                     ReceivingAddress::dCTIDHSubAddr(_) => "dctidh_subaddress".to_string(),
+                    ReceivingAddress::ViewingAddress(_) => "viewing_address".to_string(),
                 });
                 let receiver_identifier = Some(addr.receiver_identifier().value());
 
@@ -1273,6 +1281,7 @@ impl RpcApi for RpcServer {
                 ReceivingAddress::GenerationSubAddr(_) => "GenerationSubAddr",
                 ReceivingAddress::dCTIDH(_) => "dCTIDH",
                 ReceivingAddress::dCTIDHSubAddr(_) => "dCTIDHSubAddr",
+                ReceivingAddress::ViewingAddress(_) => "ViewingAddress",
             },
             to_address.receiver_identifier()
         );
@@ -1284,7 +1293,7 @@ impl RpcApi for RpcServer {
         )];
 
         let change_policy = ChangePolicy::RecoverToNextUnusedKey {
-            key_type: KeyType::Generation,
+            key_type: KeyType::ViewingAddress,
             medium: UtxoNotificationMedium::OnChain,
         };
 
@@ -1455,6 +1464,85 @@ impl RpcApi for RpcServer {
                 data: None,
             })),
         }
+    }
+
+    async fn nth_receiving_address_call(
+        &self,
+        request: NthReceivingAddressRequest,
+    ) -> RpcResult<NthReceivingAddressResponse> {
+        let network = self.state.cli().network;
+        let key_type = KeyType::from(request.key_type);
+        let index = request.index;
+
+        // A symmetric key is a secret, not an address.
+        if key_type == KeyType::Symmetric {
+            return Err(RpcError::Server(JsonError::Custom {
+                code: -32602,
+                message: "Symmetric keys have no receiving address".to_string(),
+                data: None,
+            }));
+        }
+
+        let mut wallet = Wallet::from(self.state.clone());
+
+        let receiving_address = wallet
+            .nth_receiving_address(key_type, index, request.record)
+            .await
+            .map_err(|e| {
+                RpcError::Server(JsonError::Custom {
+                    code: -32602,
+                    message: e.to_string(),
+                    data: None,
+                })
+            })?;
+        let address = receiving_address.to_bech32m(network).map_err(|e| {
+            RpcError::Server(JsonError::Custom {
+                code: -32000,
+                message: format!("Failed to encode address: {}", e),
+                data: None,
+            })
+        })?;
+
+        Ok(NthReceivingAddressResponse { address })
+    }
+
+    async fn address_index_call(
+        &self,
+        request: AddressIndexRequest,
+    ) -> RpcResult<AddressIndexResponse> {
+        let network = self.state.cli().network;
+
+        // A symmetric key also parses, but it is a secret, not an address.
+        let parsed = ReceivingAddress::from_bech32m(&request.address, network)
+            .ok()
+            .filter(|address| !matches!(address, ReceivingAddress::Symmetric(_)));
+        let Some(address) = parsed else {
+            return Err(RpcError::Server(JsonError::Custom {
+                code: -32602,
+                message: "Invalid address format".to_string(),
+                data: None,
+            }));
+        };
+
+        let found = self
+            .state
+            .lock_guard()
+            .await
+            .wallet_state
+            .find_derivation_index_for_address(&address);
+
+        Ok(match found {
+            Some((key_type, index)) => AddressIndexResponse {
+                key_type: Some(key_type.into()),
+                index: Some(index),
+                payment_id: address.payment_id(),
+            },
+            None => AddressIndexResponse {
+                key_type: None,
+                index: None,
+                payment_id: None,
+            },
+        })
     }
 
     async fn get_utxos_by_receiver_call(
@@ -1714,6 +1802,387 @@ pub mod tests {
             .unwrap();
         assert_eq!(None, symmetric_response.address);
         assert_eq!(None, symmetric_response.address_type);
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn nth_receiving_address_looks_up_or_records() {
+        use std::sync::Arc;
+
+        use serde_json::json;
+
+        use crate::application::json_rpc::core::api::ops::Namespace;
+        use crate::application::json_rpc::core::api::ops::RpcMethods;
+        use crate::application::json_rpc::core::model::json::JsonError;
+        use crate::application::json_rpc::core::model::message::AddressIndexRequest;
+        use crate::application::json_rpc::core::model::message::NthReceivingAddressRequest;
+        use crate::application::json_rpc::core::model::message::RpcKeyType;
+
+        let rpc_server = test_rpc_server().await;
+        let mut global_state_lock = rpc_server.state.clone();
+        let key_counter = |key_type: KeyType| {
+            let state = rpc_server.state.clone();
+            async move {
+                state
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .spending_key_counter(key_type)
+            }
+        };
+        let router = RpcMethods::new_router(
+            Arc::new(rpc_server.clone()),
+            HashSet::from([Namespace::Wallet]),
+        );
+
+        // Called by its method name. The key type defaults to generation, and
+        // nothing is recorded by default.
+        let generated = rpc_server.generate_address().await.unwrap().address;
+        let generation_key_counter = key_counter(KeyType::Generation).await;
+        let dispatched = router
+            .dispatch(
+                "wallet_nthReceivingAddress",
+                json!({"index": generation_key_counter - 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json!({"address": generated}), dispatched);
+        router
+            .dispatch(
+                "wallet_nthReceivingAddress",
+                json!({"index": generation_key_counter + 5}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            generation_key_counter,
+            key_counter(KeyType::Generation).await
+        );
+
+        for key_type in [
+            RpcKeyType::Generation,
+            RpcKeyType::Dctidh,
+            RpcKeyType::ViewingAddress,
+        ] {
+            let wallet_key_type = KeyType::from(key_type);
+            let nth_address = |index: u64, record: bool| {
+                rpc_server.nth_receiving_address(NthReceivingAddressRequest {
+                    key_type,
+                    index,
+                    record,
+                })
+            };
+            let index_of = |address: String| async {
+                let response = rpc_server
+                    .address_index(AddressIndexRequest { address })
+                    .await
+                    .unwrap();
+                response.index
+            };
+
+            // An address that the wallet has handed out.
+            let handed_out_index = key_counter(wallet_key_type).await;
+            let handed_out = global_state_lock
+                .lock_guard_mut()
+                .await
+                .wallet_state
+                .next_unused_spending_key(wallet_key_type)
+                .await
+                .to_address()
+                .to_bech32m(Network::Main)
+                .unwrap();
+            let counter = key_counter(wallet_key_type).await;
+            assert_eq!(handed_out_index + 1, counter);
+            for record in [false, true] {
+                let response = nth_address(handed_out_index, record).await.unwrap();
+                assert_eq!(handed_out, response.address, "{wallet_key_type}");
+            }
+            assert_eq!(counter, key_counter(wallet_key_type).await);
+
+            // Looking up an address beyond the counter records nothing.
+            let last_index = counter + 3;
+            let expected = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(wallet_key_type, last_index)
+                .to_address()
+                .to_bech32m(Network::Main)
+                .unwrap();
+            let looked_up = nth_address(last_index, false).await.unwrap().address;
+            assert_eq!(expected, looked_up);
+            nth_address(u64::MAX, false).await.unwrap();
+            assert_eq!(counter, key_counter(wallet_key_type).await);
+            assert_eq!(None, index_of(looked_up).await);
+
+            // Recording it raises the counter to just beyond its index, which
+            // makes all addresses up to it the wallet's own.
+            let recorded = nth_address(last_index, true).await.unwrap().address;
+            assert_eq!(expected, recorded);
+            assert_eq!(last_index + 1, key_counter(wallet_key_type).await);
+            for index in counter..=last_index {
+                let address = nth_address(index, false).await.unwrap().address;
+                assert_eq!(Some(index), index_of(address).await);
+            }
+
+            // Too many keys to record at once.
+            let result = nth_address(u64::MAX, true).await;
+            let Err(RpcError::Server(JsonError::Custom { code, message, .. })) = result else {
+                panic!("{wallet_key_type} key must be refused, got {result:?}");
+            };
+            assert_eq!(-32602, code);
+            assert!(message.contains("Cannot record"), "{message}");
+            assert_eq!(last_index + 1, key_counter(wallet_key_type).await);
+        }
+
+        // A symmetric key is a secret, not an address.
+        global_state_lock
+            .lock_guard_mut()
+            .await
+            .wallet_state
+            .next_unused_spending_key(KeyType::Symmetric)
+            .await;
+        for record in [false, true] {
+            let result = rpc_server
+                .nth_receiving_address(NthReceivingAddressRequest {
+                    key_type: RpcKeyType::Symmetric,
+                    index: 0,
+                    record,
+                })
+                .await;
+            let Err(RpcError::Server(JsonError::Custom { code, .. })) = result else {
+                panic!("symmetric keys must be refused, got {result:?}");
+            };
+            assert_eq!(-32602, code);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn address_index_is_the_index_that_nth_receiving_address_takes() {
+        use std::sync::Arc;
+
+        use serde_json::json;
+
+        use crate::application::json_rpc::core::api::ops::Namespace;
+        use crate::application::json_rpc::core::api::ops::RpcMethods;
+        use crate::application::json_rpc::core::model::json::JsonError;
+        use crate::application::json_rpc::core::model::message::AddressIndexRequest;
+        use crate::application::json_rpc::core::model::message::AddressIndexResponse;
+        use crate::application::json_rpc::core::model::message::NthReceivingAddressRequest;
+        use crate::application::json_rpc::core::model::message::RpcKeyType;
+        use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
+        use crate::state::wallet::address::symmetric_key::SymmetricKey;
+        use crate::state::wallet::address::ReceivingAddress;
+
+        let rpc_server = test_rpc_server().await;
+        let mut global_state_lock = rpc_server.state.clone();
+        let router = RpcMethods::new_router(
+            Arc::new(rpc_server.clone()),
+            HashSet::from([Namespace::Wallet]),
+        );
+        let not_found = AddressIndexResponse {
+            key_type: None,
+            index: None,
+            payment_id: None,
+        };
+
+        for key_type in [
+            RpcKeyType::Generation,
+            RpcKeyType::Dctidh,
+            RpcKeyType::ViewingAddress,
+        ] {
+            let wallet_key_type = KeyType::from(key_type);
+            for _ in 0..2 {
+                global_state_lock
+                    .lock_guard_mut()
+                    .await
+                    .wallet_state
+                    .next_unused_spending_key(wallet_key_type)
+                    .await;
+            }
+            let counter = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .spending_key_counter(wallet_key_type);
+
+            for index in 0..counter {
+                let address = rpc_server
+                    .nth_receiving_address(NthReceivingAddressRequest {
+                        key_type,
+                        index,
+                        record: false,
+                    })
+                    .await
+                    .unwrap()
+                    .address;
+                let found = rpc_server
+                    .address_index(AddressIndexRequest { address })
+                    .await
+                    .unwrap();
+                let expected = AddressIndexResponse {
+                    key_type: Some(key_type),
+                    index: Some(index),
+                    payment_id: None,
+                };
+                assert_eq!(expected, found, "{wallet_key_type} key {index}");
+            }
+
+            // Not generated by this wallet.
+            let not_generated = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(wallet_key_type, counter)
+                .to_address()
+                .to_bech32m(Network::Main)
+                .unwrap();
+            let response = rpc_server
+                .address_index(AddressIndexRequest {
+                    address: not_generated,
+                })
+                .await
+                .unwrap();
+            assert_eq!(not_found, response, "{wallet_key_type} key {counter}");
+        }
+
+        // Called by its method name, with a subaddress: the derivation index
+        // is that of the base address.
+        let subaddress = rpc_server.generate_subaddress(42).await.unwrap();
+        let base_address_index = rpc_server
+            .address_index(AddressIndexRequest {
+                address: subaddress.base_address,
+            })
+            .await
+            .unwrap()
+            .index
+            .unwrap();
+        let dispatched = router
+            .dispatch(
+                "wallet_addressIndex",
+                json!({"address": subaddress.address}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            json!({"keyType": "generation", "index": base_address_index, "paymentId": 42}),
+            dispatched
+        );
+
+        // Another wallet's address.
+        let foreign =
+            ReceivingAddress::from(GenerationReceivingAddress::derive_from_seed(rand::random()))
+                .to_bech32m(Network::Main)
+                .unwrap();
+        let dispatched_foreign = router
+            .dispatch("wallet_addressIndex", json!({"address": foreign}))
+            .await
+            .unwrap();
+        assert_eq!(json!({"keyType": null, "index": null}), dispatched_foreign);
+
+        // Not an address. A symmetric key is a secret, not an address.
+        let symmetric = ReceivingAddress::from(SymmetricKey::from_seed(rand::random()))
+            .to_bech32m(Network::Main)
+            .unwrap();
+        for not_an_address in ["not an address".to_string(), symmetric] {
+            let result = rpc_server
+                .address_index(AddressIndexRequest {
+                    address: not_an_address,
+                })
+                .await;
+            let Err(RpcError::Server(JsonError::Custom { code, message, .. })) = result else {
+                panic!("must be refused, got {result:?}");
+            };
+            assert_eq!(-32602, code);
+            assert_eq!("Invalid address format", message);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn send_tx_sends_change_to_the_next_unused_viewing_address_key() {
+        use itertools::Itertools;
+        use serde_json::json;
+
+        use crate::application::json_rpc::core::model::message::SendTxRequest;
+        use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
+        use crate::state::wallet::address::ReceivingAddress;
+        use crate::tests::shared::blocks::make_mock_block;
+
+        let network = Network::Main;
+        let to_address =
+            ReceivingAddress::from(GenerationReceivingAddress::derive_from_seed(rand::random()))
+                .to_bech32m(network)
+                .unwrap();
+        let counted_key_types = [
+            KeyType::Generation,
+            KeyType::Symmetric,
+            KeyType::ViewingAddress,
+        ];
+
+        // A wallet holding the composer reward of block 1.
+        let wallet = WalletEntropy::new_random();
+        let mut cli = cli_args::Args::default_with_network(network);
+        cli.tx_proving_capability = Some(TxProvingCapability::ProofCollection);
+        let mut global_state_lock = mock_genesis_global_state(2, wallet.clone(), cli).await;
+        let (block1, composer_expected_utxos) = make_mock_block(
+            &Block::genesis(network),
+            None,
+            wallet.nth_generation_spending_key(0),
+            Default::default(),
+            network,
+        )
+        .await;
+        global_state_lock
+            .set_new_self_composed_tip(block1, composer_expected_utxos)
+            .await
+            .unwrap();
+        let rpc_server = RpcServer::new(global_state_lock, None);
+
+        let request: SendTxRequest = serde_json::from_value(json!({
+            "amount": "1",
+            "fee": "0.1",
+            "toAddress": to_address,
+        }))
+        .unwrap();
+
+        let counters = || async {
+            let state = rpc_server.state.lock_guard().await;
+            counted_key_types.map(|key_type| state.wallet_state.spending_key_counter(key_type))
+        };
+        let counters_before = counters().await;
+        let response = rpc_server.send_tx(request).await.unwrap();
+        let counters_after = counters().await;
+
+        let viewing_key_counter_before = counters_before[2];
+        let change_key = rpc_server
+            .state
+            .lock_guard()
+            .await
+            .wallet_state
+            .nth_spending_key(KeyType::ViewingAddress, viewing_key_counter_before);
+
+        let change_outputs = response
+            .outputs
+            .iter()
+            .filter(|output| output.is_change)
+            .collect_vec();
+        assert_eq!(1, change_outputs.len());
+        assert_eq!(
+            change_key.lock_script_hash(),
+            change_outputs[0].utxo.lock_script_hash,
+            "change must go to viewing address key {viewing_key_counter_before}"
+        );
+
+        // Only a viewing address key is consumed.
+        for (key_type, (before, after)) in counted_key_types
+            .into_iter()
+            .zip(counters_before.into_iter().zip(counters_after))
+        {
+            let consumed = key_type == KeyType::ViewingAddress;
+            assert_eq!(before + u64::from(consumed), after, "{key_type} counter");
+        }
     }
 
     #[apply(shared_tokio_runtime)]

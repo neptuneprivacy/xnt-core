@@ -10,6 +10,8 @@ use super::dctidh_address;
 use super::generation_address;
 use super::receiving_address::ReceivingAddress;
 use super::symmetric_key;
+use super::viewing_address;
+use crate::application::config::network::Network;
 use crate::protocol::consensus::transaction::announcement::Announcement;
 use crate::protocol::consensus::transaction::lock_script::LockScript;
 use crate::protocol::consensus::transaction::lock_script::LockScriptAndWitness;
@@ -18,8 +20,9 @@ use crate::protocol::consensus::transaction::utxo::Utxo;
 use crate::state::wallet::incoming_utxo::IncomingUtxo;
 use crate::BFieldElement;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, strum::EnumString)]
 #[cfg_attr(test, derive(strum::EnumIter))]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
 #[repr(u8)]
 pub enum KeyType {
     /// [generation_address] built on [crate::prelude::twenty_first::math::lattice::kem]
@@ -31,13 +34,30 @@ pub enum KeyType {
     Symmetric = symmetric_key::SYMMETRIC_KEY_FLAG_U8,
 
     /// [generation_address] subaddress with payment_id
+    #[strum(serialize = "generation_subaddress", serialize = "GenerationSubAddr")]
     GenerationSubAddr = generation_address::GENERATION_SUBADDR_FLAG_U8,
 
     /// [dctidh_address] shorter address
+    #[strum(serialize = "dctidh")]
     dCTIDH = dctidh_address::CTIDH_FLAG_U8,
 
     /// [dctidh_address] subaddress with payment_id
+    #[strum(serialize = "dctidh_subaddress", serialize = "dCTIDHSubAddr")]
     dCTIDHSubAddr = dctidh_address::CTIDH_SUBADDR_FLAG_U8,
+
+    /// An address format that leaks transaction information to anyone who
+    /// knows the address, if on-chain announcements are used.
+    ///
+    /// The notification encryption key is derived from the address through
+    /// symmetric crypto only.
+    ///
+    /// This address format should not be reused to request payments from
+    /// multiple parties.
+    ///
+    /// Attacker only needs to know the address in order to see the entire
+    /// onchain transaction history of that address.
+    #[strum(serialize = "viewing_address", serialize = "ViewingAddress")]
+    ViewingAddress = viewing_address::VIEWING_ADDRESS_FLAG_U8,
 }
 
 impl KeyType {
@@ -52,6 +72,7 @@ impl KeyType {
             Self::Generation | Self::GenerationSubAddr => Self::Generation,
             Self::Symmetric => Self::Symmetric,
             Self::dCTIDH | Self::dCTIDHSubAddr => Self::dCTIDH,
+            Self::ViewingAddress => Self::ViewingAddress,
         }
     }
 }
@@ -64,6 +85,7 @@ impl std::fmt::Display for KeyType {
             Self::GenerationSubAddr => write!(f, "GenerationSubAddr"),
             Self::dCTIDH => write!(f, "dCTIDH"),
             Self::dCTIDHSubAddr => write!(f, "dCTIDHSubAddr"),
+            Self::ViewingAddress => write!(f, "ViewingAddress"),
         }
     }
 }
@@ -76,6 +98,7 @@ impl From<&ReceivingAddress> for KeyType {
             ReceivingAddress::GenerationSubAddr(_) => Self::GenerationSubAddr,
             ReceivingAddress::dCTIDH(_) => Self::dCTIDH,
             ReceivingAddress::dCTIDHSubAddr(_) => Self::dCTIDHSubAddr,
+            ReceivingAddress::ViewingAddress(_) => Self::ViewingAddress,
         }
     }
 }
@@ -86,6 +109,7 @@ impl From<&SpendingKey> for KeyType {
             SpendingKey::Generation(_) => Self::Generation,
             SpendingKey::Symmetric(_) => Self::Symmetric,
             SpendingKey::dCTIDH(_) => Self::dCTIDH,
+            SpendingKey::ViewingAddressKey(_) => Self::ViewingAddress,
         }
     }
 }
@@ -106,6 +130,7 @@ impl TryFrom<&Announcement> for KeyType {
             Ok(kt) if kt == Self::GenerationSubAddr.into() => Ok(Self::GenerationSubAddr),
             Ok(kt) if kt == Self::dCTIDH.into() => Ok(Self::dCTIDH),
             Ok(kt) if kt == Self::dCTIDHSubAddr.into() => Ok(Self::dCTIDHSubAddr),
+            Ok(kt) if kt == Self::ViewingAddress.into() => Ok(Self::ViewingAddress),
             _ => bail!("encountered Announcement of unknown type"),
         }
     }
@@ -120,6 +145,7 @@ impl KeyType {
             Self::GenerationSubAddr,
             Self::dCTIDH,
             Self::dCTIDHSubAddr,
+            Self::ViewingAddress,
         ]
     }
 }
@@ -136,6 +162,9 @@ pub enum SpendingKey {
 
     /// a [dctidh_address] key
     dCTIDH(dctidh_address::dCTIDHSpendingKey),
+
+    /// A key for a "viewing address"
+    ViewingAddressKey(viewing_address::ViewingAddressKey),
 }
 
 impl std::hash::Hash for SpendingKey {
@@ -162,6 +191,12 @@ impl From<dctidh_address::dCTIDHSpendingKey> for SpendingKey {
     }
 }
 
+impl From<viewing_address::ViewingAddressKey> for SpendingKey {
+    fn from(key: viewing_address::ViewingAddressKey) -> Self {
+        Self::ViewingAddressKey(key)
+    }
+}
+
 // future improvements: a strong argument can be made that this type
 // (and the key types it wraps) should not have any methods with
 // outside types as parameters.  for example:
@@ -180,6 +215,34 @@ impl SpendingKey {
             Self::Generation(k) => k.to_address().into(),
             Self::Symmetric(k) => k.into(),
             Self::dCTIDH(k) => k.to_address().into(),
+            Self::ViewingAddressKey(k) => k.to_address().into(),
+        }
+    }
+
+    /// Export the viewing key that corresponds to this spending key, encoded as
+    /// bech32m.
+    ///
+    /// A viewing key grants the ability to recognize incoming UTXOs without the
+    /// ability to spend them. Only some key types support viewing keys; for the
+    /// rest this returns an error. Currently the generation and viewing address
+    /// key types are supported.
+    ///
+    /// Viewing keys also do not grant the ability to check if received UTXOs
+    /// have been spent. For that you would need the receiver preimage in
+    /// addition to the viewing key.
+    pub fn to_viewing_key_bech32m(&self, network: Network) -> Result<String> {
+        match self {
+            Self::Generation(k) => k.viewing_key().to_bech32m(network),
+            // For a viewing address, the address *is* the viewing key.
+            Self::ViewingAddressKey(k) => Ok(k.to_address().to_bech32m(network)),
+            Self::dCTIDH(_) => bail!(
+                "Key type {} does not support viewing keys.",
+                KeyType::from(self)
+            ),
+            Self::Symmetric(_) => bail!(
+                "Key type {} does not, cannot, and should not support viewing keys",
+                KeyType::from(self)
+            ),
         }
     }
 
@@ -191,17 +254,23 @@ impl SpendingKey {
             }
             SpendingKey::Symmetric(symmetric_key) => symmetric_key.lock_script_and_witness(),
             SpendingKey::dCTIDH(dctidh_key) => dctidh_key.lock_script_and_witness(),
+            SpendingKey::ViewingAddressKey(key) => key.lock_script_and_witness(),
         }
     }
 
-    pub(crate) fn lock_script(&self) -> LockScript {
+    pub fn lock_script(&self) -> LockScript {
         LockScript {
             program: self.lock_script_and_witness().program,
         }
     }
 
     pub fn lock_script_hash(&self) -> Digest {
-        self.lock_script().hash()
+        match self {
+            SpendingKey::Generation(k) => k.lock_script_hash(),
+            SpendingKey::Symmetric(k) => k.lock_script_hash(),
+            SpendingKey::dCTIDH(k) => k.lock_script_hash(),
+            SpendingKey::ViewingAddressKey(k) => k.lock_script_hash(),
+        }
     }
 
     /// True for dCTIDH keys derived with the legacy (pre-v0.3) lock
@@ -212,7 +281,7 @@ impl SpendingKey {
     pub fn is_legacy(&self) -> bool {
         match self {
             Self::dCTIDH(k) => k.is_legacy(),
-            Self::Generation(_) | Self::Symmetric(_) => false,
+            Self::Generation(_) | Self::Symmetric(_) | Self::ViewingAddressKey(_) => false,
         }
     }
 
@@ -226,6 +295,7 @@ impl SpendingKey {
             Self::Generation(k) => k.receiver_preimage(),
             Self::Symmetric(k) => k.receiver_preimage(),
             Self::dCTIDH(k) => k.receiver_preimage(),
+            Self::ViewingAddressKey(k) => k.receiver_preimage(),
         }
     }
 
@@ -247,6 +317,7 @@ impl SpendingKey {
             Self::Generation(k) => k.receiver_identifier(),
             Self::Symmetric(k) => k.receiver_identifier(),
             Self::dCTIDH(k) => k.receiver_identifier(),
+            Self::ViewingAddressKey(k) => k.receiver_identifier(),
         }
     }
 
@@ -267,6 +338,7 @@ impl SpendingKey {
             Self::Generation(k) => k.decrypt(ciphertext_bfes),
             Self::Symmetric(k) => k.decrypt(ciphertext_bfes).map_err(anyhow::Error::new),
             Self::dCTIDH(k) => k.decrypt(ciphertext_bfes),
+            Self::ViewingAddressKey(k) => k.to_address().decrypt(ciphertext_bfes),
         }
     }
 
@@ -283,51 +355,66 @@ impl SpendingKey {
     ///  - Logs a warning for any announcement targeted at this key that cannot
     ///    be decrypted.
     pub fn scan_for_announced_utxos(&self, tx_kernel: &TransactionKernel) -> Vec<IncomingUtxo> {
-        // pre-compute some fields, and early-abort if key cannot receive.
         let receiver_identifier = self.receiver_identifier();
-        let receiver_preimage = self.privacy_preimage();
-        let lock_script_hash = self.lock_script_hash();
 
         // for all announcements
         tx_kernel
             .announcements
             .iter()
 
-            // ... that are marked as encrypted to our key type (including subaddress types)
-            .filter(|pa| self.matches_announcement_key_type(pa))
-
             // ... that match the receiver_id of this key
-            .filter(move |pa| {
+            .filter(|pa| {
                 matches!(common::receiver_identifier_from_announcement(pa), Ok(r) if r == receiver_identifier)
             })
 
-            // ... extract ciphertext
-            .filter_map(|pa| {
-                self.ok_warn(common::ciphertext_from_announcement(pa))
-            })
-
-            // ... which can be decrypted with this key (payment_id is now inside ciphertext)
-            .filter_map(|c| {
-                let (utxo, sender_randomness, payment_id) = self.ok_warn(self.decrypt(&c))?;
-                Some((utxo, sender_randomness, payment_id))
-            })
-
-            // ... and whose lock script this key can actually satisfy. A third
-            // party can craft an announcement that decrypts under this key but
-            // whose UTXO is locked by a foreign script; tracking it would
-            // inflate the wallet balance with unspendable funds.
-            .filter(|(utxo, _, _)| utxo.lock_script_hash() == lock_script_hash)
-
-            // and join those with the receiver digest to get a commitment
-            // Note: the commitment is computed in the same way as in the mutator set.
-            .map(|(utxo, sender_randomness, payment_id)| IncomingUtxo {
-                utxo,
-                sender_randomness,
-                receiver_preimage,
-                is_guesser_fee: false,
-                payment_id,
-            })
+            // ... and announce a UTXO to this key
+            .filter_map(|pa| self.incoming_utxo_from_announcement(pa))
             .collect()
+    }
+
+    /// Decrypt a single announcement with this key, if it is of this key's type
+    /// and decryptable, and if this key can spend the announced UTXO.
+    ///
+    /// The caller is responsible for having matched the announcement's receiver
+    /// identifier to this key; this method only checks the key-type flag,
+    /// attempts decryption, and checks the lock of the announced UTXO.
+    ///
+    /// # Side Effects
+    ///
+    ///  - Logs a warning if the announcement cannot be decrypted.
+    pub(crate) fn incoming_utxo_from_announcement(
+        &self,
+        announcement: &Announcement,
+    ) -> Option<IncomingUtxo> {
+        // the announcement must be marked as encrypted to our key type
+        // (including subaddress types)
+        if !self.matches_announcement_key_type(announcement) {
+            return None;
+        }
+
+        // ... extract ciphertext
+        let ciphertext = self.ok_warn(common::ciphertext_from_announcement(announcement))?;
+
+        // ... which can be decrypted with this key (payment_id is inside ciphertext)
+        let (utxo, sender_randomness, payment_id) = self.ok_warn(self.decrypt(&ciphertext))?;
+
+        // ... and whose lock script this key can actually satisfy. A third
+        // party can craft an announcement that decrypts under this key but
+        // whose UTXO is locked by a foreign script; tracking it would
+        // inflate the wallet balance with unspendable funds.
+        if utxo.lock_script_hash() != self.lock_script_hash() {
+            return None;
+        }
+
+        // and join those with the receiver digest to get a commitment
+        // Note: the commitment is computed in the same way as in the mutator set.
+        Some(IncomingUtxo {
+            utxo,
+            sender_randomness,
+            receiver_preimage: self.privacy_preimage(),
+            is_guesser_fee: false,
+            payment_id,
+        })
     }
 
     /// converts a result into an Option and logs a warning on any error
@@ -354,5 +441,82 @@ impl SpendingKey {
 
         // Match if the base types are the same
         announcement_kt.base_type() == my_kt.base_type()
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::str::FromStr;
+
+    use strum::IntoEnumIterator;
+
+    use super::*;
+
+    #[test]
+    fn keytype_from_str_works_when_all_lowercase() {
+        assert_eq!(
+            KeyType::Generation,
+            KeyType::from_str("generation").unwrap()
+        );
+        assert_eq!(KeyType::Symmetric, KeyType::from_str("symmetric").unwrap());
+        assert_eq!(KeyType::dCTIDH, KeyType::from_str("dctidh").unwrap());
+        assert_eq!(
+            KeyType::ViewingAddress,
+            KeyType::from_str("viewing_address").unwrap()
+        );
+        assert_eq!(
+            KeyType::GenerationSubAddr,
+            KeyType::from_str("generation_subaddress").unwrap()
+        );
+        assert_eq!(
+            KeyType::dCTIDHSubAddr,
+            KeyType::from_str("dctidh_subaddress").unwrap()
+        );
+        assert!(KeyType::from_str("generation address").is_err());
+    }
+
+    #[test]
+    fn keytype_string_roundtrip() {
+        for v in KeyType::iter() {
+            let as_str = v.to_string();
+            println!("as_str: {as_str}");
+            assert_eq!(v, KeyType::from_str(&as_str).unwrap());
+        }
+    }
+
+    #[test]
+    fn viewing_key_export_supported_for_generation_and_viewing_address_only() {
+        let network = Network::Main;
+        let seed = Digest::default();
+
+        // Generation and viewing address support viewing keys and export as
+        // bech32m with the expected human-readable prefixes.
+        let generation_vk = SpendingKey::from(
+            generation_address::GenerationSpendingKey::derive_from_seed(seed),
+        )
+        .to_viewing_key_bech32m(network)
+        .unwrap();
+        assert!(generation_vk.starts_with(generation_address::GENERATION_VIEWING_KEY_HRP_PREFIX));
+
+        let viewing_address_vk =
+            SpendingKey::from(viewing_address::ViewingAddressKey::from_seed(seed))
+                .to_viewing_key_bech32m(network)
+                .unwrap();
+        assert!(viewing_address_vk.starts_with(viewing_address::VIEWING_ADDRESS_HRP_PREFIX));
+
+        // dCTIDH does not support viewing keys.
+        assert!(
+            SpendingKey::from(dctidh_address::dCTIDHSpendingKey::derive_from_seed(seed))
+                .to_viewing_key_bech32m(network)
+                .is_err()
+        );
+
+        // Symmetric does not and may not support viewing keys.
+        assert!(
+            SpendingKey::from(symmetric_key::SymmetricKey::from_seed(seed))
+                .to_viewing_key_bech32m(network)
+                .is_err()
+        );
     }
 }

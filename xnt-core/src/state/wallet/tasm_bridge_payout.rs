@@ -108,6 +108,19 @@ pub(crate) fn has_burns(kernel: &TransactionKernel) -> bool {
         .any(|burns| !burns.is_empty())
 }
 
+/// The lock script hashes that the burns in the settle announcements of
+/// `kernel` name. Only keys with one of these locks can be paid by `kernel`,
+/// see [`payouts_to_keys`].
+pub(crate) fn burn_lock_script_hashes(kernel: &TransactionKernel) -> Vec<Digest> {
+    kernel
+        .announcements
+        .iter()
+        .filter_map(settlement_burns)
+        .flatten()
+        .map(|burn| burn.lock_script_hash)
+        .collect()
+}
+
 /// The payouts in `kernel` to `key`, see [`payouts_to_keys`].
 pub fn payouts_to(kernel: &TransactionKernel, key: &SpendingKey) -> Vec<BridgePayout> {
     payouts_to_keys(kernel, std::slice::from_ref(key))

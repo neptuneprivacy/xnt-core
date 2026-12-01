@@ -25,8 +25,8 @@ pub enum ConsolidationTarget {
     #[default]
     Inactive,
 
-    /// Send each consolidated output to this wallet's Generation key at
-    /// [`CONSOLIDATION_KEY_INDEX`](crate::api::tx_initiation::consolidate::CONSOLIDATION_KEY_INDEX).
+    /// Send each consolidated output to this wallet's next unused viewing
+    /// address key.
     ActiveDynamic,
 
     /// Send each consolidated output to a fixed address.
