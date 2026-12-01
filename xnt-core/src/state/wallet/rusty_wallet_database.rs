@@ -478,6 +478,14 @@ impl RustyWalletDatabase {
         self.tables.dctidh_key_counter.set(counter).await;
     }
 
+    pub fn get_viewing_address_key_counter(&self) -> u64 {
+        self.tables.viewing_address_key_counter.get()
+    }
+
+    pub async fn set_viewing_address_key_counter(&mut self, counter: u64) {
+        self.tables.viewing_address_key_counter.set(counter).await;
+    }
+
     /// retrieve the bound below which CTIDH derivation indices may hold funds
     /// at legacy-format locks, if recorded
     pub fn get_legacy_dctidh_key_bound(&self) -> Option<u64> {

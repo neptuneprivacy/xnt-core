@@ -12,6 +12,7 @@ pub mod encrypted_utxo_notification;
 pub mod generation_address;
 mod receiving_address;
 pub mod symmetric_key;
+pub mod viewing_address;
 
 pub use addressable_key::KeyType;
 pub use addressable_key::SpendingKey;
@@ -51,6 +52,16 @@ mod tests {
         worker::test_bech32m_conversion(GenerationReceivingAddress::derive_from_seed(seed).into());
     }
 
+    /// tests bech32m serialize, deserialize with a viewing address
+    #[proptest]
+    fn test_bech32m_conversion_viewing_address(#[strategy(arb())] seed: Digest) {
+        worker::test_bech32m_conversion(
+            viewing_address::ViewingAddressKey::from_seed(seed)
+                .to_address()
+                .into(),
+        );
+    }
+
     #[proptest(cases = 3)]
     fn announced_utxo_with_foreign_lock_script_is_rejected(
         #[strategy(arb())] wallet_entropy: WalletEntropy,
@@ -60,6 +71,7 @@ mod tests {
             SpendingKey::from(wallet_entropy.nth_generation_spending_key(0)),
             SpendingKey::from(wallet_entropy.nth_symmetric_key(0)),
             SpendingKey::from(wallet_entropy.nth_dctidh_spending_key(0)),
+            SpendingKey::from(wallet_entropy.nth_viewing_address_key(0)),
         ];
         for key in keys {
             worker::announced_utxo_with_foreign_lock_script_is_rejected(

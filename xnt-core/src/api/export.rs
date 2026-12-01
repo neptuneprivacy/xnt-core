@@ -31,6 +31,8 @@ pub use crate::state::transaction::tx_creation_artifacts::TxCreationArtifacts;
 pub use crate::state::transaction::tx_proving_capability::TxProvingCapability;
 pub use crate::state::wallet::address::generation_address::GenerationSpendingKey;
 pub use crate::state::wallet::address::symmetric_key::SymmetricKey;
+pub use crate::state::wallet::address::viewing_address::ViewingAddress;
+pub use crate::state::wallet::address::viewing_address::ViewingAddressKey;
 pub use crate::state::wallet::address::KeyType;
 pub use crate::state::wallet::address::ReceivingAddress;
 pub use crate::state::wallet::address::SpendingKey;

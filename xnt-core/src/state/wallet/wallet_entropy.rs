@@ -10,11 +10,14 @@ use tasm_lib::twenty_first::tip5::digest::Digest;
 use tasm_lib::twenty_first::xfe;
 use zeroize::ZeroizeOnDrop;
 
+use super::address::KeyType;
 use super::address::ReceivingAddress;
+use super::address::SpendingKey;
 use crate::protocol::consensus::block::block_height::BlockHeight;
 use crate::state::wallet::address::dctidh_address;
 use crate::state::wallet::address::generation_address;
 use crate::state::wallet::address::symmetric_key;
+use crate::state::wallet::address::viewing_address;
 use crate::state::wallet::secret_key_material::SecretKeyMaterial;
 
 /// The wallet's one source of randomness, from which all keys are derived.
@@ -59,6 +62,20 @@ impl WalletEntropy {
     /// or proof-upgrader (gobbling) fee.
     pub(crate) fn prover_fee_address(&self) -> ReceivingAddress {
         self.composer_fee_key().to_address().into()
+    }
+
+    /// Get the nth derived spending key of a given type.
+    pub fn nth_spending_key(&self, key_type: KeyType, derivation_index: u64) -> SpendingKey {
+        match key_type {
+            KeyType::Generation | KeyType::GenerationSubAddr => {
+                self.nth_generation_spending_key(derivation_index).into()
+            }
+            KeyType::Symmetric => self.nth_symmetric_key(derivation_index).into(),
+            KeyType::dCTIDH | KeyType::dCTIDHSubAddr => {
+                self.nth_dctidh_spending_key(derivation_index).into()
+            }
+            KeyType::ViewingAddress => self.nth_viewing_address_key(derivation_index).into(),
+        }
     }
 
     /// derives a generation spending key at `index`
@@ -140,6 +157,27 @@ impl WalletEntropy {
             .concat(),
         );
         symmetric_key::SymmetricKey::from_seed(key_seed)
+    }
+
+    pub fn nth_viewing_address_key(&self, index: u64) -> viewing_address::ViewingAddressKey {
+        // All viewing address keys can be derived from this master key.
+        let view_master_key = Tip5::hash_varlen(
+            &[
+                self.secret_seed.0.encode(),
+                bfe_vec![viewing_address::VIEWING_ADDRESS_FLAG],
+            ]
+            .concat(),
+        );
+
+        let key_seed = Tip5::hash_varlen(
+            &[
+                view_master_key.encode(),
+                bfe_vec![viewing_address::VIEWING_ADDRESS_FLAG, index],
+            ]
+            .concat(),
+        );
+
+        viewing_address::ViewingAddressKey::from_seed(key_seed)
     }
 
     // note: legacy tests were written to call nth_generation_spending_key()

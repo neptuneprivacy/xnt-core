@@ -1,6 +1,6 @@
 # Keys and Addresses
 
-`xnt-core` uses an extensible system of keys and addresses.  This is accomplished via an abstract type for each.  At present two types of keys are supported: `Generation` and `Symmetric`.
+`xnt-core` uses an extensible system of keys and addresses.  This is accomplished via an abstract type for each.  Supported key types include `Generation`, `Symmetric`, `dCTIDH` and `ViewingAddress`.
 
 ## Abstraction layer
 
@@ -55,6 +55,31 @@ correct, it would be safe to put funds in a paper or metal wallet and ignore
 them for decades, perhaps until they are transferred to the original owner's
 children or grand-children.
 
+### `ViewingAddress` keys and addresses
+
+A viewing address is both a viewing key and an address. This means that anyone with knowledge of the
+address can decrypt all on-chain notifications of UTXOs sent to this address.
+
+On-chain payment notifications are aes-256-gcm encrypted with a key that can be read directly from
+the address. So anyone that sees the address can decrypt all UTXO notifications for this address.
+
+For this reason, `ViewingAddress` addresses should never be shared with more than one other party, as this
+would destroy privacy.
+
+A bad way of using `ViewingAddress` keys would be to request donations sent to a `ViewingAddress`. If that was
+done, anyone would be able to see all amounts sent to this address, as long as on-chain payment
+notifications are used.
+
+`ViewingAddress` is the shortest standard address format.
+
+Knowledge of the address does not allow spending: that requires the preimage of a 192-bit hash lock,
+which is derived from the wallet seed. So unlike a `Symmetric` "address", a `ViewingAddress` handed
+out by mistake leaks privacy, but not funds.
+
+The human readable prefix is `xntview` followed by a network character, e.g. `xntviewm1...` on main
+net. Viewing address keys have their own derivation counter, so they never share an index with
+`Generation` receiving addresses. The JSON-RPC method `wallet_sendTx` sends change to the next unused
+viewing address key.
 
 ### `Symmetric` keys and addresses
 
@@ -68,7 +93,6 @@ the originating wallet.  However additional use-cases exist such as sending betw
 
 Data encrypted with `Symmetric` keys is smaller than data encrypted with asymmetric keys such as `Generation`.  As such, it requires less blockchain space and should result in lower fees.
 
-For this reason change output notifications are encrypted with a `Symmetric` key by default and it is desirable to do the same for all outputs destined for the
-originating wallet.
+Change outputs used to be sent to `Symmetric` keys by default, but they are now sent to the next unused `ViewingAddress` key, with on-chain notification (`ChangePolicy::default()`). The reason is that `Symmetric` keys are easy to misuse in a way that loses funds: a `Symmetric` address is also its spending key (see below), so anyone who hands it out, believing it to be an ordinary receiving address, gives away the funds sent to it. A `ViewingAddress` handed out by mistake leaks privacy, but not funds. For this reason, `Symmetric` keys are being phased out.
 
 Note that the `Symmetric` variant of abstract types `SpendingKey` and `ReceivingAddress` both use the same underlying `SymmetricKey`.  So they differ only in the methods available.  For this reason, it is important never to give an "address" of the `Symmetric` type to an untrusted third party, because it is also the spending key.

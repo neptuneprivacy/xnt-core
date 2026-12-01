@@ -7556,6 +7556,159 @@ mod tests {
         use crate::application::rpc::server::error::RpcError;
         use crate::tests::shared::blocks::mine_block_to_wallet_invalid_block_proof;
 
+        /// Change sent to the next viewing address key is recognized from its
+        /// on-chain announcement once confirmed, and can be spent again.
+        #[traced_test]
+        #[apply(shared_tokio_runtime)]
+        async fn change_to_viewing_address_is_received_and_spendable() -> Result<()> {
+            let network = Network::Main;
+            let cli_args = cli_args::Args {
+                tx_proving_capability: Some(TxProvingCapability::ProofCollection),
+                network,
+                ..Default::default()
+            };
+            let alice_wallet = WalletEntropy::new_random();
+            let mut alice = test_rpc_server(alice_wallet.clone(), 2, cli_args).await;
+            let token = cookie_token(&alice).await;
+
+            let genesis_block = Block::genesis(network);
+            let (block1, composer_expected_utxos) = make_mock_block(
+                &genesis_block,
+                None,
+                alice_wallet.nth_generation_spending_key(0),
+                Default::default(),
+                network,
+            )
+            .await;
+            alice
+                .state
+                .set_new_self_composed_tip(block1.clone(), composer_expected_utxos)
+                .await?;
+
+            let external_output = |amount| -> OutputFormat {
+                let address = WalletEntropy::new_random()
+                    .nth_generation_spending_key(0)
+                    .to_address();
+                (address.into(), amount, UtxoNotificationMedium::OnChain).into()
+            };
+            let viewing_key_counter = |server: &NeptuneRPCServer| {
+                let state = server.state.clone();
+                async move {
+                    state
+                        .lock_guard()
+                        .await
+                        .wallet_state
+                        .spending_key_counter(KeyType::ViewingAddress)
+                }
+            };
+
+            // Index 0 is reserved when the wallet is created.
+            let change_index = viewing_key_counter(&alice).await;
+            assert_eq!(1, change_index);
+
+            // Pay 5 out of the liquid composer reward with a fee of 1; the rest
+            // is change to the next viewing address key.
+            let fee = NativeCurrencyAmount::coins(1);
+            let tx_artifacts = alice
+                .clone()
+                .send(
+                    context::current(),
+                    token,
+                    vec![external_output(NativeCurrencyAmount::coins(5))],
+                    ChangePolicy::recover_to_next_unused_viewing_key_onchain(),
+                    fee,
+                    0,
+                    None,
+                )
+                .await?;
+            assert_eq!(change_index + 1, viewing_key_counter(&alice).await);
+
+            let change_key = alice
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(KeyType::ViewingAddress, change_index);
+            let change_lock_script_hash = change_key.lock_script_hash();
+            let change_outputs = tx_artifacts
+                .details()
+                .tx_outputs
+                .iter()
+                .filter(|output| output.is_change())
+                .collect_vec();
+            assert_eq!(1, change_outputs.len());
+            assert_eq!(
+                change_lock_script_hash,
+                change_outputs[0].utxo().lock_script_hash()
+            );
+            let spent: NativeCurrencyAmount = tx_artifacts
+                .details()
+                .tx_inputs
+                .iter()
+                .map(|input| input.utxo.get_native_currency_amount())
+                .sum();
+            let change_amount = change_outputs[0].utxo().get_native_currency_amount();
+            assert_eq!(spent, change_amount + NativeCurrencyAmount::coins(5) + fee);
+
+            // On-chain change is not an expected UTXO, so once confirmed it can
+            // only be recognized by scanning its announcement.
+            let block2 =
+                invalid_block_with_transaction(&block1, tx_artifacts.transaction.clone().into());
+            alice.state.set_new_tip(block2.clone()).await?;
+            let balance = alice
+                .clone()
+                .confirmed_available_balance(context::current(), token)
+                .await?;
+            assert!(balance >= change_amount, "change must be part of balance");
+            let change_is_monitored = alice
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .wallet_db
+                .monitored_utxos()
+                .get_all()
+                .await
+                .iter()
+                .any(|mutxo| {
+                    mutxo.utxo.lock_script_hash() == change_lock_script_hash
+                        && mutxo.utxo.get_native_currency_amount() == change_amount
+                });
+            assert!(change_is_monitored, "change must be recognized");
+
+            // Spending the whole balance requires unlocking the viewing
+            // address lock.
+            let spending_tx_artifacts = alice
+                .clone()
+                .send(
+                    context::current(),
+                    token,
+                    vec![external_output(balance)],
+                    ChangePolicy::exact_change(),
+                    NativeCurrencyAmount::zero(),
+                    0,
+                    None,
+                )
+                .await?;
+            assert!(spending_tx_artifacts
+                .details()
+                .tx_inputs
+                .iter()
+                .any(|input| input.utxo.lock_script_hash() == change_lock_script_hash));
+
+            let block3 = invalid_block_with_transaction(
+                &block2,
+                spending_tx_artifacts.transaction.clone().into(),
+            );
+            alice.state.set_new_tip(block3).await?;
+            assert!(alice
+                .confirmed_available_balance(context::current(), token)
+                .await?
+                .is_zero());
+
+            Ok(())
+        }
+
         #[traced_test]
         #[apply(shared_tokio_runtime)]
         async fn send_to_many_n_outputs() {
@@ -7670,6 +7823,7 @@ mod tests {
             use crate::state::wallet::address::dctidh_address::{dCTIDHSpendingKey, dCTIDHSubAddress};
             use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
             use crate::state::wallet::address::symmetric_key::SymmetricKey;
+            use crate::state::wallet::address::viewing_address::ViewingAddressKey;
             use crate::state::wallet::address::SpendingKey;
 
             // sends a tx with two outputs: one self, one external.
@@ -7776,6 +7930,9 @@ mod tests {
                         }
                         dCTIDHSubAddress::new(addr, payment_id).unwrap().into()
                     }
+                    KeyType::ViewingAddress => ViewingAddressKey::from_seed(rng.random())
+                        .to_address()
+                        .into(),
                 };
                 let output1: OutputFormat = (
                     external_receiving_address.clone(),

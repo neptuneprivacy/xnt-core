@@ -43,6 +43,7 @@ use neptune_privacy::state::wallet::coin_with_possible_timelock::CoinWithPossibl
 use neptune_privacy::state::wallet::secret_key_material::SecretKeyMaterial;
 use neptune_privacy::state::wallet::utxo_notification::PrivateNotificationData;
 use neptune_privacy::state::wallet::utxo_notification::UtxoNotificationMedium;
+use neptune_privacy::state::wallet::wallet_entropy::WalletEntropy;
 use neptune_privacy::state::wallet::wallet_file::WalletFile;
 use neptune_privacy::state::wallet::wallet_file::WalletFileContext;
 use neptune_privacy::state::wallet::wallet_status::WalletStatus;
@@ -160,12 +161,31 @@ enum Command {
         address: String,
     },
 
-    /// Get the nth generation receiving address.
+    /// Get the nth address of the specified type
     ///
     /// Ignoring the ones that have been generated in the past; re-generate them
     /// if necessary. Do not increment any counters or modify state in any way.
     NthReceivingAddress {
         index: usize,
+
+        key_type: KeyType,
+
+        #[clap(long, default_value_t)]
+        network: Network,
+    },
+
+    /// Get the nth viewing key of the specified type
+    ///
+    /// A viewing key grants the ability to recognize incoming UTXOs without the
+    /// ability to spend them. Only some key types support viewing keys;
+    /// requesting one for an unsupported key type is an error. Currently only
+    /// the `generation` and `viewing_address` key types are supported.
+    ///
+    /// Does not increment any counters or modify state in any way.
+    NthViewingKey {
+        index: usize,
+
+        key_type: KeyType,
 
         #[clap(long, default_value_t)]
         network: Network,
@@ -699,11 +719,27 @@ async fn main() -> Result<()> {
             print_seed_phrase_dialog(wallet_secret.secret_key());
             return Ok(());
         }
-        Command::NthReceivingAddress { network, index } => {
-            return get_nth_receiving_address(*network, args.data_dir.clone(), *index);
+        Command::NthReceivingAddress {
+            network,
+            key_type,
+            index,
+        } => {
+            return print_nth_receiving_address(*network, args.data_dir.clone(), *key_type, *index);
+        }
+        Command::NthViewingKey {
+            network,
+            key_type,
+            index,
+        } => {
+            return print_nth_viewing_key(*network, args.data_dir.clone(), *key_type, *index);
         }
         Command::PremineReceivingAddress { network } => {
-            return get_nth_receiving_address(*network, args.data_dir.clone(), 0);
+            return print_nth_receiving_address(
+                *network,
+                args.data_dir.clone(),
+                KeyType::Generation,
+                0,
+            );
         }
         Command::ShamirCombine { t, network } => {
             let wallet_dir =
@@ -935,6 +971,7 @@ async fn main() -> Result<()> {
         | Command::ShamirCombine { .. }
         | Command::ShamirShare { .. }
         | Command::NthReceivingAddress { .. }
+        | Command::NthViewingKey { .. }
         | Command::PremineReceivingAddress { .. } => {
             unreachable!("Case should be handled earlier.")
         }
@@ -1108,6 +1145,7 @@ async fn main() -> Result<()> {
                         ReceivingAddress::GenerationSubAddr(_) => "GenerationSubAddr",
                         ReceivingAddress::dCTIDH(_) => "dCTIDH",
                         ReceivingAddress::dCTIDHSubAddr(_) => "dCTIDHSubAddr",
+                        ReceivingAddress::ViewingAddress(_) => "ViewingAddress",
                     };
                     println!("Valid address!");
                     println!("Address type: {address_type}");
@@ -1414,7 +1452,7 @@ async fn main() -> Result<()> {
                         amount,
                         notify_other,
                     )],
-                    ChangePolicy::recover_to_next_unused_key(KeyType::Symmetric, notify_self),
+                    ChangePolicy::recover_to_next_unused_key(KeyType::ViewingAddress, notify_self),
                     fee,
                     exclude_recent_blocks,
                     None,
@@ -1474,7 +1512,7 @@ async fn main() -> Result<()> {
                         release_timestamp,
                     )],
                     ChangePolicy::recover_to_next_unused_key(
-                        KeyType::Symmetric,
+                        KeyType::ViewingAddress,
                         UtxoNotificationMedium::OnChain,
                     ),
                     fee,
@@ -1539,7 +1577,7 @@ async fn main() -> Result<()> {
                     token,
                     parsed_outputs,
                     ChangePolicy::recover_to_next_unused_key(
-                        KeyType::Symmetric,
+                        KeyType::ViewingAddress,
                         UtxoNotificationMedium::OnChain,
                     ),
                     fee,
@@ -1773,15 +1811,9 @@ async fn get_cookie_hint(client: &RPCClient, args: &Config) -> anyhow::Result<au
     }
 }
 
-/// Get the nth receiving address directly from the wallet.
-///
-/// Read the wallet file directly; avoid going through the RPC interface of
-/// `xnt-core`.
-fn get_nth_receiving_address(
-    network: Network,
-    data_dir: Option<PathBuf>,
-    index: usize,
-) -> Result<()> {
+/// Get the [`WalletEntropy`] directly from the file system; without going
+/// through xnt-core.
+fn get_wallet_entropy(network: Network, data_dir: Option<PathBuf>) -> Result<WalletEntropy> {
     let wallet_dir = DataDirectory::get(data_dir.clone(), network)?.wallet_directory_path();
 
     // Get wallet object, create various wallet secret files
@@ -1792,33 +1824,71 @@ fn get_nth_receiving_address(
         wallet_file_name.display(),
     );
 
-    println!("{}", wallet_file_name.display());
-
     let wallet_file = match WalletFile::read_from_file(&wallet_file_name) {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!(
+            bail!(
                 "Could not open wallet file at {}. Got error: {e}",
                 wallet_file_name.to_string_lossy()
             );
-            return Ok(());
         }
     };
-    let wallet_entropy = wallet_file.entropy();
+    Ok(wallet_file.entropy())
+}
 
-    let nth_spending_key = wallet_entropy.nth_generation_spending_key(index as u64);
-    let nth_receiving_address = nth_spending_key.to_address();
-    let nth_address_as_string = match nth_receiving_address.to_bech32m(network) {
+/// Print the nth receiving address.
+///
+/// Read the wallet file directly; avoid going through the RPC interface of
+/// `xnt-core`.
+fn print_nth_receiving_address(
+    network: Network,
+    data_dir: Option<PathBuf>,
+    key_type: KeyType,
+    index: usize,
+) -> Result<()> {
+    ensure!(
+        !key_type.is_subaddress(),
+        "Key type {key_type} is a subaddress type and has no nth address; use its base key type."
+    );
+    let wallet_entropy = get_wallet_entropy(network, data_dir)?;
+
+    let key = wallet_entropy.nth_spending_key(key_type, index as u64);
+    let address = key.to_address();
+    let address = match address.to_bech32m(network) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
-                "Could not export address as bech32m; got error:{e}\nRaw address:\n{nth_receiving_address:?}"
+                "Could not export address as bech32m; got error:{e}\nRaw address:\n{address:?}"
             );
             return Ok(());
         }
     };
 
-    println!("{nth_address_as_string}");
+    println!("{address}");
+    Ok(())
+}
+
+/// Print the nth viewing key.
+///
+/// Read the wallet file directly; avoid going through the RPC interface of
+/// `xnt-core`. Report an error if the key type does not support viewing
+/// keys.
+fn print_nth_viewing_key(
+    network: Network,
+    data_dir: Option<PathBuf>,
+    key_type: KeyType,
+    index: usize,
+) -> Result<()> {
+    ensure!(
+        !key_type.is_subaddress(),
+        "Key type {key_type} is a subaddress type and has no viewing key; use its base key type."
+    );
+    let wallet_entropy = get_wallet_entropy(network, data_dir)?;
+
+    let key = wallet_entropy.nth_spending_key(key_type, index as u64);
+    let viewing_key = key.to_viewing_key_bech32m(network)?;
+
+    println!("{viewing_key}");
     Ok(())
 }
 

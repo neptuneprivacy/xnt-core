@@ -12,6 +12,7 @@ use super::common::SubAddress;
 use super::dctidh_address;
 use super::generation_address;
 use super::symmetric_key;
+use super::viewing_address;
 use crate::api::export::KeyType;
 use crate::application::config::network::Network;
 use crate::protocol::consensus::transaction::announcement::Announcement;
@@ -47,6 +48,13 @@ pub enum ReceivingAddress {
 
     /// a [dctidh_address] subaddress with payment_id
     dCTIDHSubAddr(dctidh_address::dCTIDHSubAddress),
+
+    /// An address that should only be known by sender and receiver.
+    ///
+    /// Any attacker in possession of the address can decrypt all announcement
+    /// to the address and thus read the address' entire transaction history,
+    /// assuming onchain announcements are used.
+    ViewingAddress(viewing_address::ViewingAddress),
 }
 
 impl From<generation_address::GenerationReceivingAddress> for ReceivingAddress {
@@ -97,6 +105,12 @@ impl From<dctidh_address::dCTIDHSubAddress> for ReceivingAddress {
     }
 }
 
+impl From<viewing_address::ViewingAddress> for ReceivingAddress {
+    fn from(value: viewing_address::ViewingAddress) -> Self {
+        Self::ViewingAddress(value)
+    }
+}
+
 impl TryFrom<ReceivingAddress> for generation_address::GenerationReceivingAddress {
     type Error = anyhow::Error;
 
@@ -118,6 +132,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(a) => a.receiver_identifier(),
             Self::dCTIDH(a) => a.receiver_identifier(),
             Self::dCTIDHSubAddr(a) => a.receiver_identifier(),
+            Self::ViewingAddress(a) => a.receiver_id(),
         }
     }
 
@@ -126,7 +141,10 @@ impl ReceivingAddress {
         match self {
             Self::GenerationSubAddr(a) => Some(a.payment_id_u64()),
             Self::dCTIDHSubAddr(a) => Some(a.payment_id_u64()),
-            Self::Generation(_) | Self::Symmetric(_) | Self::dCTIDH(_) => None,
+            Self::Generation(_)
+            | Self::Symmetric(_)
+            | Self::dCTIDH(_)
+            | Self::ViewingAddress(_) => None,
         }
     }
 
@@ -162,6 +180,9 @@ impl ReceivingAddress {
             ReceivingAddress::dCTIDHSubAddr(subaddr) => {
                 subaddr.generate_announcement(&utxo_notification_payload)
             }
+            ReceivingAddress::ViewingAddress(addr) => {
+                Ok(addr.generate_announcement(&utxo_notification_payload))
+            }
         }
     }
 
@@ -194,6 +215,9 @@ impl ReceivingAddress {
                     .base()
                     .private_utxo_notification(&utxo_notification_payload, network)
             }
+            ReceivingAddress::ViewingAddress(addr) => {
+                Ok(addr.private_utxo_notification(&utxo_notification_payload, network))
+            }
         }
     }
 
@@ -207,7 +231,10 @@ impl ReceivingAddress {
         match self {
             Self::dCTIDH(a) => a.validate_encryption_key(),
             Self::dCTIDHSubAddr(a) => a.base().validate_encryption_key(),
-            Self::Generation(_) | Self::Symmetric(_) | Self::GenerationSubAddr(_) => Ok(()),
+            Self::Generation(_)
+            | Self::Symmetric(_)
+            | Self::GenerationSubAddr(_)
+            | Self::ViewingAddress(_) => Ok(()),
         }
     }
 
@@ -230,6 +257,7 @@ impl ReceivingAddress {
             GenerationSubAddr(Box<generation_address::GenerationSubAddress>),
             dCTIDH(dctidh_address::UncheckedReceivingAddress),
             dCTIDHSubAddr(dctidh_address::UncheckedSubAddress),
+            ViewingAddress(viewing_address::ViewingAddress),
         }
 
         Ok(match Unchecked::deserialize(deserializer)? {
@@ -238,18 +266,8 @@ impl ReceivingAddress {
             Unchecked::GenerationSubAddr(a) => Self::GenerationSubAddr(*a),
             Unchecked::dCTIDH(a) => Self::dCTIDH(Box::new(a.into())),
             Unchecked::dCTIDHSubAddr(a) => Self::dCTIDHSubAddr(a.into()),
+            Unchecked::ViewingAddress(a) => Self::ViewingAddress(a),
         })
-    }
-
-    /// returns the `spending_lock`
-    pub fn spending_lock(&self) -> Digest {
-        match self {
-            Self::Generation(a) => a.spending_lock(),
-            Self::Symmetric(k) => k.lock_after_image(),
-            Self::GenerationSubAddr(a) => a.base().spending_lock(),
-            Self::dCTIDH(a) => a.spending_lock(),
-            Self::dCTIDHSubAddr(a) => a.base().spending_lock(),
-        }
     }
 
     /// returns a privacy digest which is the post-image of privacy preimage of
@@ -261,6 +279,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(a) => a.base().receiver_postimage(),
             Self::dCTIDH(a) => a.receiver_postimage(),
             Self::dCTIDHSubAddr(a) => a.base().receiver_postimage(),
+            Self::ViewingAddress(a) => a.receiver_postimage(),
         }
     }
 
@@ -276,6 +295,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(a) => a.encrypt(utxo_notification_payload),
             Self::dCTIDH(a) => a.encrypt(utxo_notification_payload),
             Self::dCTIDHSubAddr(a) => a.encrypt(utxo_notification_payload),
+            Self::ViewingAddress(a) => Ok(a.encrypt(utxo_notification_payload)),
         }
     }
 
@@ -296,6 +316,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(k) => k.to_bech32m(network),
             Self::dCTIDH(k) => k.to_bech32m(network),
             Self::dCTIDHSubAddr(k) => k.to_bech32m(network),
+            Self::ViewingAddress(a) => Ok(a.to_bech32m(network)),
         }
     }
 
@@ -336,6 +357,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(k) => k.to_bech32m(network),
             Self::dCTIDH(k) => k.to_bech32m(network),
             Self::dCTIDHSubAddr(k) => k.to_bech32m(network),
+            Self::ViewingAddress(a) => Ok(a.to_bech32m(network)),
         }
     }
 
@@ -409,6 +431,11 @@ impl ReceivingAddress {
             return Ok(addr.into());
         }
 
+        // Try viewing address (prefix: xntview)
+        if let Ok(addr) = viewing_address::ViewingAddress::from_bech32m(encoded, network) {
+            return Ok(addr.into());
+        }
+
         // Try symmetric key
         let key = symmetric_key::SymmetricKey::from_bech32m(encoded, network)?;
         Ok(key.into())
@@ -424,6 +451,7 @@ impl ReceivingAddress {
             }
             Self::dCTIDH(_) => dctidh_address::dCTIDHReceivingAddress::get_hrp(network),
             Self::dCTIDHSubAddr(_) => dctidh_address::dCTIDHSubAddress::get_hrp(network),
+            Self::ViewingAddress(_) => viewing_address::ViewingAddress::get_hrp(network),
         }
     }
 
@@ -437,6 +465,7 @@ impl ReceivingAddress {
             Self::GenerationSubAddr(x) => x.base().lock_script().hash(),
             Self::dCTIDH(x) => x.lock_script().hash(),
             Self::dCTIDHSubAddr(x) => x.base().lock_script().hash(),
+            Self::ViewingAddress(x) => x.lock_script().hash(),
         }
     }
 

@@ -125,6 +125,7 @@ mod tests {
     use neptune_privacy::api::export::Network;
     use neptune_privacy::api::export::SpendingKey;
     use neptune_privacy::api::export::SymmetricKey;
+    use neptune_privacy::api::export::ViewingAddressKey;
     use neptune_privacy::prelude::triton_vm::prelude::BFieldElement;
     use proptest::prop_assert_eq;
     use proptest_arbitrary_interop::arb;
@@ -134,13 +135,19 @@ mod tests {
 
     impl<'a> arbitrary::Arbitrary<'a> for Beneficiary {
         fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-            let address_type = usize::arbitrary(u)? % KeyType::all_types().len();
-            let spending_key: SpendingKey = if address_type == 0 {
-                SymmetricKey::from_seed(Digest::arbitrary(u)?).into()
-            } else if address_type == 1 {
-                GenerationSpendingKey::derive_from_seed(Digest::arbitrary(u)?).into()
-            } else {
-                unreachable!()
+            // key types whose spending key can be built from a seed alone
+            let key_types = [
+                KeyType::Symmetric,
+                KeyType::Generation,
+                KeyType::ViewingAddress,
+            ];
+            let seed = Digest::arbitrary(u)?;
+            let key_type = key_types[usize::arbitrary(u)? % key_types.len()];
+            let spending_key: SpendingKey = match key_type {
+                KeyType::Symmetric => SymmetricKey::from_seed(seed).into(),
+                KeyType::Generation => GenerationSpendingKey::derive_from_seed(seed).into(),
+                KeyType::ViewingAddress => ViewingAddressKey::from_seed(seed).into(),
+                _ => unreachable!(),
             };
             let address = spending_key.to_address().to_bech32m(Network::Main).unwrap();
 

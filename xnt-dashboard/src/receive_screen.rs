@@ -149,7 +149,7 @@ impl ReceiveScreen {
                             self.current_key_type = match self.current_key_type {
                                 KeyType::Generation | KeyType::GenerationSubAddr => KeyType::dCTIDH,
                                 KeyType::dCTIDH | KeyType::dCTIDHSubAddr => KeyType::Generation,
-                                KeyType::Symmetric => KeyType::Generation,
+                                KeyType::Symmetric | KeyType::ViewingAddress => KeyType::Generation,
                             };
                             // Clear cached address so we fetch a fresh one for the new key type.
                             *self.data.lock().unwrap() = None;
@@ -237,6 +237,7 @@ impl Widget for ReceiveScreen {
             KeyType::Generation | KeyType::GenerationSubAddr => "Generation",
             KeyType::Symmetric => "Symmetric",
             KeyType::dCTIDH | KeyType::dCTIDHSubAddr => "CTIDH",
+            KeyType::ViewingAddress => "Viewing",
         };
         let (mut address, address_abbrev) = match receiving_address {
             Some(addr) => match self.current_key_type {

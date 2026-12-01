@@ -1066,8 +1066,8 @@ mod tests {
             )
             .await;
 
-        // The default change policy derives the next symmetric key.
-        let change_key_type = KeyType::Symmetric;
+        // The default change policy derives the next viewing address key.
+        let change_key_type = KeyType::ViewingAddress;
         let num_change_keys = bob
             .lock_guard()
             .await

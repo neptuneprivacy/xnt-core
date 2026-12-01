@@ -527,7 +527,7 @@ impl RpcApi for RpcServer {
                         .find_addressable_spending_key_for_utxo(&incoming.utxo);
                     let receiving_address = spending_key
                         .as_ref()
-                        .and_then(|key| key.clone().to_address().to_bech32m(network).ok());
+                        .and_then(|key| key.clone().to_address().to_display_bech32m(network).ok());
                     let receiver_identifier = spending_key
                         .as_ref()
                         .map(|key| key.receiver_identifier().value());
@@ -1058,7 +1058,7 @@ impl RpcApi for RpcServer {
                 .wallet_state
                 .get_all_known_addressable_spending_keys()
                 .find(|k| k.lock_script_hash() == lock_script_hash)
-                .and_then(|key| key.clone().to_address().to_bech32m(network).ok());
+                .and_then(|key| key.clone().to_address().to_display_bech32m(network).ok());
 
             history_rows.push(History {
                 leaf_index,
@@ -1203,6 +1203,7 @@ impl RpcApi for RpcServer {
                     ReceivingAddress::GenerationSubAddr(_) => "generation_subaddress".to_string(),
                     ReceivingAddress::dCTIDH(_) => "dctidh".to_string(),
                     ReceivingAddress::dCTIDHSubAddr(_) => "dctidh_subaddress".to_string(),
+                    ReceivingAddress::ViewingAddress(_) => "viewing_address".to_string(),
                 });
                 let receiver_identifier = Some(addr.receiver_identifier().value());
 
@@ -1272,6 +1273,7 @@ impl RpcApi for RpcServer {
                 ReceivingAddress::GenerationSubAddr(_) => "GenerationSubAddr",
                 ReceivingAddress::dCTIDH(_) => "dCTIDH",
                 ReceivingAddress::dCTIDHSubAddr(_) => "dCTIDHSubAddr",
+                ReceivingAddress::ViewingAddress(_) => "ViewingAddress",
             },
             to_address.receiver_identifier()
         );
@@ -1283,7 +1285,7 @@ impl RpcApi for RpcServer {
         )];
 
         let change_policy = ChangePolicy::RecoverToNextUnusedKey {
-            key_type: KeyType::Generation,
+            key_type: KeyType::ViewingAddress,
             medium: UtxoNotificationMedium::OnChain,
         };
 
@@ -1687,6 +1689,91 @@ pub mod tests {
             .unwrap();
         assert_eq!(None, symmetric_response.address);
         assert_eq!(None, symmetric_response.address_type);
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn send_tx_sends_change_to_the_next_unused_viewing_address_key() {
+        use itertools::Itertools;
+        use serde_json::json;
+
+        use crate::application::json_rpc::core::model::message::SendTxRequest;
+        use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
+        use crate::state::wallet::address::ReceivingAddress;
+        use crate::tests::shared::blocks::make_mock_block;
+
+        let network = Network::Main;
+        let to_address =
+            ReceivingAddress::from(GenerationReceivingAddress::derive_from_seed(rand::random()))
+                .to_bech32m(network)
+                .unwrap();
+        let counted_key_types = [
+            KeyType::Generation,
+            KeyType::Symmetric,
+            KeyType::ViewingAddress,
+        ];
+
+        // A wallet holding the composer reward of block 1.
+        let wallet = WalletEntropy::new_random();
+        let mut cli = cli_args::Args::default_with_network(network);
+        cli.tx_proving_capability = Some(TxProvingCapability::ProofCollection);
+        let mut global_state_lock = mock_genesis_global_state(2, wallet.clone(), cli).await;
+        let (block1, composer_expected_utxos) = make_mock_block(
+            &Block::genesis(network),
+            None,
+            wallet.nth_generation_spending_key(0),
+            Default::default(),
+            network,
+        )
+        .await;
+        global_state_lock
+            .set_new_self_composed_tip(block1, composer_expected_utxos)
+            .await
+            .unwrap();
+        let rpc_server = RpcServer::new(global_state_lock, None);
+
+        let request: SendTxRequest = serde_json::from_value(json!({
+            "amount": "1",
+            "fee": "0.1",
+            "toAddress": to_address,
+        }))
+        .unwrap();
+
+        let counters = || async {
+            let state = rpc_server.state.lock_guard().await;
+            counted_key_types.map(|key_type| state.wallet_state.spending_key_counter(key_type))
+        };
+        let counters_before = counters().await;
+        let response = rpc_server.send_tx(request).await.unwrap();
+        let counters_after = counters().await;
+
+        let viewing_key_counter_before = counters_before[2];
+        let change_key = rpc_server
+            .state
+            .lock_guard()
+            .await
+            .wallet_state
+            .nth_spending_key(KeyType::ViewingAddress, viewing_key_counter_before);
+
+        let change_outputs = response
+            .outputs
+            .iter()
+            .filter(|output| output.is_change)
+            .collect_vec();
+        assert_eq!(1, change_outputs.len());
+        assert_eq!(
+            change_key.lock_script_hash(),
+            change_outputs[0].utxo.lock_script_hash,
+            "change must go to viewing address key {viewing_key_counter_before}"
+        );
+
+        // Only a viewing address key is consumed.
+        for (key_type, (before, after)) in counted_key_types
+            .into_iter()
+            .zip(counters_before.into_iter().zip(counters_after))
+        {
+            let consumed = key_type == KeyType::ViewingAddress;
+            assert_eq!(before + u64::from(consumed), after, "{key_type} counter");
+        }
     }
 
     #[apply(shared_tokio_runtime)]

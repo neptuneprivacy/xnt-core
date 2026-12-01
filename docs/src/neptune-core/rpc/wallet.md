@@ -136,6 +136,9 @@ Sends a transaction.
 2. `fee` - string, transaction fee as decimal
 3. `toAddress` - string, recipient address
 4. `excludeRecentBlocks` - number, optional, exclude UTXOs from recent blocks
+5. `maxInputs` - number, optional, maximum number of input UTXOs to select
+
+Change goes to the next unused viewing address key of the wallet, announced on-chain. Each transaction with change advances the viewing address key counter by one.
 
 **Returns**
 
