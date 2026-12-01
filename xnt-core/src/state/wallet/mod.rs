@@ -3,6 +3,7 @@ pub mod change_policy;
 pub mod coin_with_possible_timelock;
 pub(crate) mod expected_utxo;
 pub(crate) mod incoming_utxo;
+mod known_keys;
 pub(crate) mod migrate_db;
 pub(crate) mod monitored_utxo;
 pub(crate) mod rusty_wallet_database;

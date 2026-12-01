@@ -96,6 +96,85 @@ curl -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","metho
 
 ---
 
+## wallet_nthReceivingAddress
+
+Returns the receiving address at a derivation index. By default this is a lookup that changes nothing; with `record` the wallet also records the address, so that it recognizes funds sent to it.
+
+**Parameters**
+
+1. `index` - number, derivation index of the address
+2. `keyType` - (optional) `generation` (default), `dctidh` or `viewing_address`
+3. `record` - (optional) boolean, defaults to `false`
+   - `false`: lookup only. No address is generated and the derivation counter is left untouched. The wallet does not recognize funds sent to an address whose index is at or above the derivation counter, so do not hand out such an address.
+   - `true`: raises the derivation counter to `index + 1`, unless it is there already. The addresses of all indices below `index` are recorded along with it, and the wallet recognizes funds sent to any of them. One call records at most 1 000 000 new addresses (10 000 for `dctidh`); the node is busy while it derives them.
+
+**Returns**
+
+`address` - string, bech32-encoded address
+
+**Errors**
+
+- `record` is `true` and `index` is more than 1 000 000 (10 000 for `dctidh`) beyond the derivation counter
+- `keyType` is `symmetric`: a symmetric key is a secret, not an address
+
+**Example**
+
+```
+// Request: look up address 1000000 without recording it
+curl -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"wallet_nthReceivingAddress","params":{"index":1000000},"id":1}'
+
+// Request: record address 1000000 and all addresses below it
+curl -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"wallet_nthReceivingAddress","params":{"index":1000000,"record":true},"id":1}'
+
+// Result
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "address": "xntnwm1..."
+  }
+}
+```
+
+---
+
+## wallet_addressIndex
+
+Returns the key type and derivation index of an address that this wallet generated. This is the reverse of `wallet_nthReceivingAddress`. Does not generate a new address and leaves the derivation counter untouched.
+
+**Parameters**
+
+1. `address` - string, bech32-encoded address or subaddress
+
+**Returns**
+
+- `keyType` - `generation`, `dctidh` or `viewing_address`, or `null` if this wallet has not generated the address
+- `index` - number, derivation index of the address, or `null` if this wallet has not generated the address
+- `paymentId` - number, for subaddresses only. `keyType` and `index` are then those of the base address.
+
+**Errors**
+
+- `address` is not a valid address
+
+**Example**
+
+```
+// Request
+curl -X POST -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"wallet_addressIndex","params":{"address":"xntnwm1..."},"id":1}'
+
+// Result
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "keyType": "generation",
+    "index": 42
+  }
+}
+```
+
+---
+
 ## wallet_getBalance
 
 Returns total wallet balance.

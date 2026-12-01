@@ -365,6 +365,36 @@ pub trait RPC {
     /// index.
     async fn latest_address(token: auth::Token, key_type: KeyType) -> RpcResult<ReceivingAddress>;
 
+    /// Return the address of the specified type at the given derivation index.
+    ///
+    /// If `record` is false, this is a lookup only. It does not add a new key
+    /// to the wallet, and does not change the derivation index. The wallet
+    /// does not recognize UTXOs sent to an address that is not below the
+    /// derivation index.
+    ///
+    /// If `record` is true, the derivation index is raised to just beyond
+    /// `index` unless it is there already, so that the wallet recognizes UTXOs
+    /// sent to the address. The keys of all indices below are added to the
+    /// wallet along with it. One call adds at most 1 000 000 keys, or 10 000
+    /// dCTIDH keys.
+    async fn nth_receiving_address(
+        token: auth::Token,
+        key_type: KeyType,
+        index: u64,
+        record: bool,
+    ) -> RpcResult<ReceivingAddress>;
+
+    /// Return the key type and derivation index of the given address, or
+    /// `None` if the wallet has not generated that address. A subaddress has
+    /// the key type and derivation index of its base address.
+    ///
+    /// Does not add a new key to the wallet, and does not change the
+    /// derivation index.
+    async fn address_index(
+        token: auth::Token,
+        address: ReceivingAddress,
+    ) -> RpcResult<Option<(KeyType, u64)>>;
+
     /// Returns info about the peers we are connected to
     ///
     /// return value will be None if wallet has not received any incoming funds.
@@ -2622,6 +2652,44 @@ impl RPC for NeptuneRPCServer {
             .wallet_state
             .nth_spending_key(key_type, index)
             .to_address())
+    }
+
+    // documented in trait. do not add doc-comment.
+    async fn nth_receiving_address(
+        mut self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+        key_type: KeyType,
+        index: u64,
+        record: bool,
+    ) -> RpcResult<ReceivingAddress> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        Ok(self
+            .state
+            .api_mut()
+            .wallet_mut()
+            .nth_receiving_address(key_type, index, record)
+            .await?)
+    }
+
+    // documented in trait. do not add doc-comment.
+    async fn address_index(
+        self,
+        _context: tarpc::context::Context,
+        token: auth::Token,
+        address: ReceivingAddress,
+    ) -> RpcResult<Option<(KeyType, u64)>> {
+        log_slow_scope!(fn_name!());
+        token.auth(&self.valid_tokens)?;
+
+        Ok(self
+            .state
+            .lock_guard()
+            .await
+            .wallet_state
+            .find_derivation_index_for_address(&address))
     }
 
     // documented in trait. do not add doc-comment.
@@ -5297,6 +5365,174 @@ mod tests {
             .migrate_dctidh(ctx, token, None, Some(10), Some(fee), false)
             .await;
         assert!(matches!(fee_refused, Err(RpcError::Failed(_))));
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn nth_receiving_address_looks_up_or_records() {
+        let rpc_server = test_rpc_server(
+            WalletEntropy::new_random(),
+            2,
+            cli_args::Args::default_with_network(Network::Main),
+        )
+        .await;
+        let token = cookie_token(&rpc_server).await;
+        let key_counter = |key_type: KeyType| {
+            let state = rpc_server.state.clone();
+            async move {
+                state
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .spending_key_counter(key_type)
+            }
+        };
+        let nth_address = |key_type: KeyType, index: u64, record: bool| {
+            rpc_server.clone().nth_receiving_address(
+                context::current(),
+                token,
+                key_type,
+                index,
+                record,
+            )
+        };
+        let index_of = |address: ReceivingAddress| {
+            rpc_server
+                .clone()
+                .address_index(context::current(), token, address)
+        };
+
+        for key_type in KeyType::iter() {
+            // Addresses that the wallet has handed out.
+            let mut generated = vec![];
+            for _ in 0..2 {
+                let index = key_counter(key_type).await;
+                let address = rpc_server
+                    .clone()
+                    .next_receiving_address(context::current(), token, key_type)
+                    .await
+                    .unwrap();
+                generated.push((index, address));
+            }
+            let counter = key_counter(key_type).await;
+            for (index, address) in generated {
+                for record in [false, true] {
+                    assert_eq!(
+                        address,
+                        nth_address(key_type, index, record).await.unwrap(),
+                        "{key_type} key {index}, record: {record}"
+                    );
+                }
+            }
+            assert_eq!(counter, key_counter(key_type).await);
+
+            // Looking up an address beyond the counter records nothing.
+            let last_index = counter + 3;
+            let expected = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(key_type, last_index)
+                .to_address();
+            let looked_up = nth_address(key_type, last_index, false).await.unwrap();
+            assert_eq!(expected, looked_up);
+            nth_address(key_type, u64::MAX, false).await.unwrap();
+            assert_eq!(counter, key_counter(key_type).await);
+            assert_eq!(None, index_of(looked_up).await.unwrap());
+
+            // Recording it raises the counter to just beyond its index, which
+            // makes all addresses up to it the wallet's own.
+            let recorded = nth_address(key_type, last_index, true).await.unwrap();
+            assert_eq!(expected, recorded);
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+            for index in counter..=last_index {
+                let address = nth_address(key_type, index, false).await.unwrap();
+                assert_eq!(
+                    Some((key_type.base_type(), index)),
+                    index_of(address).await.unwrap(),
+                    "{key_type} key {index}"
+                );
+            }
+
+            // Recording an address below the counter changes nothing.
+            nth_address(key_type, 0, true).await.unwrap();
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+
+            // Too many keys to record at once.
+            let refused = nth_address(key_type, u64::MAX, true).await;
+            assert!(
+                matches!(refused, Err(RpcError::WalletError(_))),
+                "{key_type} key must be refused, got {refused:?}"
+            );
+            assert_eq!(last_index + 1, key_counter(key_type).await);
+        }
+    }
+
+    #[apply(shared_tokio_runtime)]
+    async fn address_index_is_the_index_that_nth_receiving_address_takes() {
+        let rpc_server = test_rpc_server(
+            WalletEntropy::new_random(),
+            2,
+            cli_args::Args::default_with_network(Network::Main),
+        )
+        .await;
+        let token = cookie_token(&rpc_server).await;
+
+        for key_type in KeyType::all_types() {
+            for _ in 0..2 {
+                rpc_server
+                    .clone()
+                    .next_receiving_address(context::current(), token, key_type)
+                    .await
+                    .unwrap();
+            }
+            let counter = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .spending_key_counter(key_type);
+
+            for index in 0..counter {
+                let address = rpc_server
+                    .clone()
+                    .nth_receiving_address(context::current(), token, key_type, index, false)
+                    .await
+                    .unwrap();
+                let found = rpc_server
+                    .clone()
+                    .address_index(context::current(), token, address)
+                    .await
+                    .unwrap();
+                assert_eq!(Some((key_type.base_type(), index)), found);
+            }
+
+            // Not generated by this wallet.
+            let not_generated = rpc_server
+                .state
+                .lock_guard()
+                .await
+                .wallet_state
+                .nth_spending_key(key_type, counter)
+                .to_address();
+            let not_found = rpc_server
+                .clone()
+                .address_index(context::current(), token, not_generated)
+                .await
+                .unwrap();
+            assert_eq!(None, not_found);
+
+            assert_eq!(
+                counter,
+                rpc_server
+                    .state
+                    .lock_guard()
+                    .await
+                    .wallet_state
+                    .spending_key_counter(key_type),
+                "{key_type} key counter must be unchanged"
+            );
+        }
     }
 
     #[apply(shared_tokio_runtime)]

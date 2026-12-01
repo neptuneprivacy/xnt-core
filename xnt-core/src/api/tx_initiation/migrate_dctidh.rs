@@ -93,10 +93,9 @@ impl MigrationDestination {
 
 /// Whether the address belongs to one of the wallet's known keys.
 pub(crate) fn is_own_address(wallet_state: &WalletState, address: &ReceivingAddress) -> bool {
-    let lock_script_hash = address.lock_script_hash();
     wallet_state
-        .get_all_known_addressable_spending_keys()
-        .any(|key| key.lock_script_hash() == lock_script_hash)
+        .find_addressable_spending_key_for_lock_script_hash(address.lock_script_hash())
+        .is_some()
 }
 
 /// The fee of a migration transaction with `num_inputs` inputs, when no fee is

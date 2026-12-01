@@ -67,10 +67,10 @@ pub const SYMMETRIC_KEY_FLAG: BFieldElement = BFieldElement::new(SYMMETRIC_KEY_F
 ///
 /// implementation note:
 ///
-/// Presently `SymmetricKey` holds only the seed value. All other values are
-/// derived on as-needed (lazy) basis.  This is memory efficient and cheap to
-/// create a key, but may not be CPU efficient if duplicate operations are
-/// performed with the same key.
+/// Presently `SymmetricKey` holds the seed value and the hash of its lock
+/// script, which is computed when the key is created. All other values are
+/// derived on as-needed (lazy) basis.  This is memory efficient, but may not
+/// be CPU efficient if duplicate operations are performed with the same key.
 ///
 /// The alternative would be to pre-calculate the various values at
 /// creation-time and store them in the struct.  This has a higher up-front cost
@@ -83,9 +83,40 @@ pub const SYMMETRIC_KEY_FLAG: BFieldElement = BFieldElement::new(SYMMETRIC_KEY_F
 /// The implementation can be easily changed later if needed as the type is
 /// opaque.
 #[derive(Clone, Debug, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "arbitrary-impls"), derive(Arbitrary))]
+#[serde(from = "SymmetricKeyDto", into = "SymmetricKeyDto")]
 pub struct SymmetricKey {
     seed: Digest,
+
+    // Cached hash of the lock script; building and hashing the lock-script
+    // program is expensive.
+    // Derived from the seed, so not serialized (see `SymmetricKeyDto`).
+    lock_script_hash: Digest,
+}
+
+/// Serialization helper for [`SymmetricKey`]: only the seed is stored, all
+/// other fields are re-derived on deserialization.
+#[derive(Serialize, Deserialize)]
+struct SymmetricKeyDto {
+    seed: Digest,
+}
+
+impl From<SymmetricKeyDto> for SymmetricKey {
+    fn from(dto: SymmetricKeyDto) -> Self {
+        Self::from_seed(dto.seed)
+    }
+}
+
+impl From<SymmetricKey> for SymmetricKeyDto {
+    fn from(key: SymmetricKey) -> Self {
+        Self { seed: key.seed }
+    }
+}
+
+#[cfg(any(test, feature = "arbitrary-impls"))]
+impl<'a> Arbitrary<'a> for SymmetricKey {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        Ok(Self::from_seed(Digest::arbitrary(u)?))
+    }
 }
 
 // future improvements: a strong argument can be made that this type should not
@@ -102,7 +133,18 @@ pub struct SymmetricKey {
 impl SymmetricKey {
     /// instantiate `SymmetricKey` from a random seed
     pub fn from_seed(seed: Digest) -> Self {
-        Self { seed }
+        let mut key = Self {
+            seed,
+            lock_script_hash: Digest::default(),
+        };
+        key.lock_script_hash = key.lock_script_and_witness().program.hash();
+        key
+    }
+
+    /// The hash of this key's lock script. Cached; see the `lock_script_hash`
+    /// field.
+    pub fn lock_script_hash(&self) -> Digest {
+        self.lock_script_hash
     }
 
     /// returns the secret key

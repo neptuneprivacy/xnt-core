@@ -258,7 +258,7 @@ impl SpendingKey {
         }
     }
 
-    pub(crate) fn lock_script(&self) -> LockScript {
+    pub fn lock_script(&self) -> LockScript {
         LockScript {
             program: self.lock_script_and_witness().program,
         }
@@ -266,9 +266,10 @@ impl SpendingKey {
 
     pub fn lock_script_hash(&self) -> Digest {
         match self {
-            // cached on the key
-            Self::ViewingAddressKey(k) => k.lock_script_hash(),
-            Self::Generation(_) | Self::Symmetric(_) | Self::dCTIDH(_) => self.lock_script().hash(),
+            SpendingKey::Generation(k) => k.lock_script_hash(),
+            SpendingKey::Symmetric(k) => k.lock_script_hash(),
+            SpendingKey::dCTIDH(k) => k.lock_script_hash(),
+            SpendingKey::ViewingAddressKey(k) => k.lock_script_hash(),
         }
     }
 
@@ -357,51 +358,66 @@ impl SpendingKey {
         &self,
         tx_kernel: &TransactionKernel,
     ) -> Vec<IncomingUtxo> {
-        // pre-compute some fields, and early-abort if key cannot receive.
         let receiver_identifier = self.receiver_identifier();
-        let receiver_preimage = self.privacy_preimage();
-        let lock_script_hash = self.lock_script_hash();
 
         // for all announcements
         tx_kernel
             .announcements
             .iter()
 
-            // ... that are marked as encrypted to our key type (including subaddress types)
-            .filter(|pa| self.matches_announcement_key_type(pa))
-
             // ... that match the receiver_id of this key
-            .filter(move |pa| {
+            .filter(|pa| {
                 matches!(common::receiver_identifier_from_announcement(pa), Ok(r) if r == receiver_identifier)
             })
 
-            // ... extract ciphertext
-            .filter_map(|pa| {
-                self.ok_warn(common::ciphertext_from_announcement(pa))
-            })
-
-            // ... which can be decrypted with this key (payment_id is now inside ciphertext)
-            .filter_map(|c| {
-                let (utxo, sender_randomness, payment_id) = self.ok_warn(self.decrypt(&c))?;
-                Some((utxo, sender_randomness, payment_id))
-            })
-
-            // ... and whose lock script this key can actually satisfy. A third
-            // party can craft an announcement that decrypts under this key but
-            // whose UTXO is locked by a foreign script; tracking it would
-            // inflate the wallet balance with unspendable funds.
-            .filter(|(utxo, _, _)| utxo.lock_script_hash() == lock_script_hash)
-
-            // and join those with the receiver digest to get a commitment
-            // Note: the commitment is computed in the same way as in the mutator set.
-            .map(|(utxo, sender_randomness, payment_id)| IncomingUtxo {
-                utxo,
-                sender_randomness,
-                receiver_preimage,
-                is_guesser_fee: false,
-                payment_id,
-            })
+            // ... and announce a UTXO to this key
+            .filter_map(|pa| self.incoming_utxo_from_announcement(pa))
             .collect()
+    }
+
+    /// Decrypt a single announcement with this key, if it is of this key's type
+    /// and decryptable, and if this key can spend the announced UTXO.
+    ///
+    /// The caller is responsible for having matched the announcement's receiver
+    /// identifier to this key; this method only checks the key-type flag,
+    /// attempts decryption, and checks the lock of the announced UTXO.
+    ///
+    /// # Side Effects
+    ///
+    ///  - Logs a warning if the announcement cannot be decrypted.
+    pub(crate) fn incoming_utxo_from_announcement(
+        &self,
+        announcement: &Announcement,
+    ) -> Option<IncomingUtxo> {
+        // the announcement must be marked as encrypted to our key type
+        // (including subaddress types)
+        if !self.matches_announcement_key_type(announcement) {
+            return None;
+        }
+
+        // ... extract ciphertext
+        let ciphertext = self.ok_warn(common::ciphertext_from_announcement(announcement))?;
+
+        // ... which can be decrypted with this key (payment_id is inside ciphertext)
+        let (utxo, sender_randomness, payment_id) = self.ok_warn(self.decrypt(&ciphertext))?;
+
+        // ... and whose lock script this key can actually satisfy. A third
+        // party can craft an announcement that decrypts under this key but
+        // whose UTXO is locked by a foreign script; tracking it would
+        // inflate the wallet balance with unspendable funds.
+        if utxo.lock_script_hash() != self.lock_script_hash() {
+            return None;
+        }
+
+        // and join those with the receiver digest to get a commitment
+        // Note: the commitment is computed in the same way as in the mutator set.
+        Some(IncomingUtxo {
+            utxo,
+            sender_randomness,
+            receiver_preimage: self.privacy_preimage(),
+            is_guesser_fee: false,
+            payment_id,
+        })
     }
 
     /// converts a result into an Option and logs a warning on any error

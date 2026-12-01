@@ -11,7 +11,6 @@
 //!
 //! see [tx_initiation](super) for other APIs.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use tasm_lib::prelude::Digest;
@@ -58,7 +57,7 @@ use num_traits::CheckedAdd;
 use num_traits::CheckedSub;
 use num_traits::Zero;
 
-use crate::state::wallet::address::KeyType;
+use crate::state::wallet::address::SpendingKey;
 use crate::state::wallet::change_policy::ChangePolicy;
 use crate::state::wallet::transaction_input::TxInput;
 use crate::state::wallet::transaction_input::TxInputList;
@@ -849,16 +848,13 @@ impl TransactionInitiator {
             .into();
         if transparent {
             // Transparent transactions only spend UTXOs held by Generation keys.
-            let generation_locks: HashSet<Digest> = self
-                .global_state_lock
-                .lock_guard()
-                .await
-                .wallet_state
-                .get_known_spending_keys(KeyType::Generation)
-                .map(|key| key.lock_script_hash())
-                .collect();
-            spendable_inputs
-                .retain(|input| generation_locks.contains(&input.utxo.lock_script_hash()));
+            let state = self.global_state_lock.lock_guard().await;
+            spendable_inputs.retain(|input| {
+                matches!(
+                    state.wallet_state.find_spending_key_for_utxo(&input.utxo),
+                    Some(SpendingKey::Generation(_))
+                )
+            });
         }
         let tx_inputs = TxInputListBuilder::new()
             .spendable_inputs(spendable_inputs)
@@ -944,6 +940,7 @@ mod tests {
     use crate::state::mempool::upgrade_priority::UpgradePriority;
     use crate::state::transaction::tx_proving_capability::TxProvingCapability;
     use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
+    use crate::state::wallet::address::KeyType;
     use crate::state::wallet::address::ReceivingAddress;
     use crate::state::wallet::wallet_entropy::WalletEntropy;
     use crate::tests::shared::globalstate::mock_genesis_global_state;

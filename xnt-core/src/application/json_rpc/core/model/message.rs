@@ -25,6 +25,7 @@ use crate::state::mempool::mempool_event::MempoolEventBatch;
 use crate::state::mempool::mempool_event::MempoolEventInfo;
 use crate::state::mempool::mempool_event::RemovalReason;
 use crate::state::transaction::transaction_kernel_id::TransactionKernelId;
+use crate::state::wallet::address::KeyType;
 
 #[derive(Clone, Copy, Debug, Serialize_tuple, Deserialize_tuple)]
 #[serde(rename_all = "camelCase")]
@@ -723,6 +724,39 @@ pub struct SendTxRequest {
     pub max_inputs: Option<usize>,
 }
 
+/// Key type of a wallet address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcKeyType {
+    #[default]
+    Generation,
+    Symmetric,
+    Dctidh,
+    ViewingAddress,
+}
+
+impl From<RpcKeyType> for KeyType {
+    fn from(key_type: RpcKeyType) -> Self {
+        match key_type {
+            RpcKeyType::Generation => KeyType::Generation,
+            RpcKeyType::Symmetric => KeyType::Symmetric,
+            RpcKeyType::Dctidh => KeyType::dCTIDH,
+            RpcKeyType::ViewingAddress => KeyType::ViewingAddress,
+        }
+    }
+}
+
+impl From<KeyType> for RpcKeyType {
+    fn from(key_type: KeyType) -> Self {
+        match key_type {
+            KeyType::Generation | KeyType::GenerationSubAddr => RpcKeyType::Generation,
+            KeyType::Symmetric => RpcKeyType::Symmetric,
+            KeyType::dCTIDH | KeyType::dCTIDHSubAddr => RpcKeyType::Dctidh,
+            KeyType::ViewingAddress => RpcKeyType::ViewingAddress,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendTxUtxo {
@@ -769,6 +803,43 @@ pub struct GenerateSubaddressResponse {
     pub address: String,
     pub payment_id: u64,
     pub base_address: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NthReceivingAddressRequest {
+    /// Defaults to the generation key type.
+    #[serde(default)]
+    pub key_type: RpcKeyType,
+    pub index: u64,
+    /// Whether the wallet records the address, so that it recognizes funds
+    /// sent to it. Defaults to `false`: a lookup that changes nothing.
+    #[serde(default)]
+    pub record: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NthReceivingAddressResponse {
+    pub address: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressIndexRequest {
+    pub address: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressIndexResponse {
+    /// `None` if the wallet has not generated the address.
+    pub key_type: Option<RpcKeyType>,
+    /// `None` if the wallet has not generated the address.
+    pub index: Option<u64>,
+    /// For subaddresses only: the payment_id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
