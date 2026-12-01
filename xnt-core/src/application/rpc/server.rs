@@ -2080,7 +2080,8 @@ pub trait RPC {
     ///  - `num_inputs` -- the number of inputs to consolidate. Defaults to the
     ///    node's `--num-consolidation-inputs` setting.
     ///  - `to_address` -- set to consolidate the UTXOs to the given address as
-    ///    opposed to the node's own Generation address at derivation index 0.
+    ///    opposed to the next unused viewing address key of the node's own
+    ///    wallet.
     ///
     /// Returns the number of inputs consumed by the consolidation transaction.
     async fn consolidate(

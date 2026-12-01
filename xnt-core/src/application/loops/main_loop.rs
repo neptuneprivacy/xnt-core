@@ -44,6 +44,7 @@ use tracing::trace;
 use tracing::warn;
 use wallet_maintenance::WalletMaintenance;
 
+use crate::application::config::auto_consolidation::AutoConsolidationSettings;
 use crate::application::config::auto_consolidation::ConsolidationTarget;
 use crate::application::config::parser::multiaddr::canonical_socket_addr;
 use crate::application::loops::channel::MainToMiner;
@@ -84,6 +85,7 @@ use crate::state::mempool::upgrade_priority::UpgradePriority;
 use crate::state::mining::block_proposal::BlockProposal;
 use crate::state::networking_state::SyncAnchor;
 use crate::state::transaction::tx_proving_capability::TxProvingCapability;
+use crate::state::wallet::address::ReceivingAddress;
 use crate::state::GlobalState;
 use crate::state::GlobalStateLock;
 use crate::SUCCESS_EXIT_CODE;
@@ -102,6 +104,20 @@ const STARTUP_WALLET_MAINTENANCE_DELAY: Duration = Duration::from_secs(60);
 /// A tip at most this many target block intervals old counts as recent for
 /// the wallet maintenance after startup.
 const STARTUP_WALLET_MAINTENANCE_MAX_TIP_AGE: usize = 6;
+
+/// What makes the main loop start the wallet maintenance. See
+/// [`MainLoopHandler::spawn_wallet_maintenance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalletMaintenanceTrigger {
+    /// A new tip that a peer sent.
+    BlockFromPeer,
+
+    /// A new tip that this node mined.
+    OwnBlock,
+
+    /// The node started a while ago.
+    Startup,
+}
 
 const SANCTION_PEER_TIMEOUT_FACTOR: u64 = 40;
 
@@ -917,7 +933,8 @@ impl MainLoopHandler {
         info!("broadcasting new block to peers");
 
         self.spawn_mempool_txs_update_job(main_loop_state, update_jobs);
-        self.spawn_wallet_maintenance().await;
+        self.spawn_wallet_maintenance(WalletMaintenanceTrigger::OwnBlock)
+            .await;
 
         Ok(())
     }
@@ -1142,7 +1159,8 @@ impl MainLoopHandler {
                 //       identified by transaction-ID, into *one* update job.
                 self.spawn_mempool_txs_update_job(main_loop_state, update_jobs);
 
-                self.spawn_wallet_maintenance().await;
+                self.spawn_wallet_maintenance(WalletMaintenanceTrigger::BlockFromPeer)
+                    .await;
 
                 // Inform miner about new block.
                 self.main_to_miner_tx.send(MainToMiner::NewBlock);
@@ -1834,24 +1852,36 @@ impl MainLoopHandler {
         Ok(())
     }
 
-    /// Move funds held at legacy-format dCTIDH locks and consolidate UTXOs, as
-    /// configured, in a spawned task. Runs for every new tip, whether it comes
-    /// from a peer or from this node, and once after startup.
+    /// The number of inputs and the address, if a fixed one is set, of the
+    /// consolidation that the wallet maintenance does for `trigger`, if any.
+    fn consolidation_for(
+        trigger: WalletMaintenanceTrigger,
+        settings: AutoConsolidationSettings,
+    ) -> Option<(usize, Option<ReceivingAddress>)> {
+        if trigger != WalletMaintenanceTrigger::BlockFromPeer {
+            return None;
+        }
+
+        let num_inputs = usize::from(settings.num_inputs);
+        match settings.policy {
+            ConsolidationTarget::Inactive => None,
+            ConsolidationTarget::ActiveDynamic => Some((num_inputs, None)),
+            ConsolidationTarget::ActiveFixed { address } => Some((num_inputs, Some(*address))),
+        }
+    }
+
+    /// Move funds held at legacy-format dCTIDH locks, as configured, in a
+    /// spawned task. Runs for every new tip, whether it comes from a peer or
+    /// from this node, and once after startup. UTXOs are consolidated too, as
+    /// configured, but only for a new tip that comes from a peer.
     ///
     /// Skipped while syncing, since the tip is not current, and while the task
     /// started for an earlier tip still runs, so that two such tasks never
     /// select the same inputs.
-    async fn spawn_wallet_maintenance(&self) {
+    async fn spawn_wallet_maintenance(&self, trigger: WalletMaintenanceTrigger) {
         let migration = self.global_state_lock.cli().dctidh_migration();
-        let consolidation = {
-            let settings = self.global_state_lock.cli().auto_consolidate();
-            let num_inputs = usize::from(settings.num_inputs);
-            match settings.policy {
-                ConsolidationTarget::Inactive => None,
-                ConsolidationTarget::ActiveDynamic => Some((num_inputs, None)),
-                ConsolidationTarget::ActiveFixed { address } => Some((num_inputs, Some(*address))),
-            }
-        };
+        let consolidation =
+            Self::consolidation_for(trigger, self.global_state_lock.cli().auto_consolidate());
 
         let syncing = self
             .global_state_lock
@@ -2262,7 +2292,8 @@ impl MainLoopHandler {
                 _ = &mut startup_wallet_maintenance, if startup_wallet_maintenance_pending => {
                     startup_wallet_maintenance_pending = false;
                     if self.tip_is_recent().await {
-                        self.spawn_wallet_maintenance().await;
+                        self.spawn_wallet_maintenance(WalletMaintenanceTrigger::Startup)
+                            .await;
                     }
                 }
 
@@ -2647,6 +2678,38 @@ mod tests {
         fn mutable(&mut self) -> MutableMainLoopState {
             MutableMainLoopState::new(std::mem::take(&mut self.task_handles))
         }
+    }
+
+    #[test]
+    fn utxos_are_consolidated_only_for_a_new_tip_from_a_peer() {
+        let auto_consolidate =
+            || AutoConsolidationSettings::parse(&Some(None), 5, Network::Main).unwrap();
+
+        assert!(matches!(
+            MainLoopHandler::consolidation_for(
+                WalletMaintenanceTrigger::BlockFromPeer,
+                auto_consolidate()
+            ),
+            Some((5, None))
+        ));
+        for trigger in [
+            WalletMaintenanceTrigger::OwnBlock,
+            WalletMaintenanceTrigger::Startup,
+        ] {
+            assert!(
+                MainLoopHandler::consolidation_for(trigger, auto_consolidate()).is_none(),
+                "{trigger:?}"
+            );
+        }
+
+        // and never without `--auto-consolidate`
+        let no_auto_consolidate =
+            AutoConsolidationSettings::parse(&None, 5, Network::Main).unwrap();
+        assert!(MainLoopHandler::consolidation_for(
+            WalletMaintenanceTrigger::BlockFromPeer,
+            no_auto_consolidate
+        )
+        .is_none());
     }
 
     struct TestSetup {

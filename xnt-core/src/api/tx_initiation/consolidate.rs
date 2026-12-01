@@ -25,7 +25,6 @@ use crate::protocol::consensus::consensus_rule_set::ConsensusRuleSet;
 use crate::protocol::consensus::transaction::transaction_proof::TransactionProofType;
 use crate::protocol::consensus::type_scripts::native_currency_amount::NativeCurrencyAmount;
 use crate::state::transaction::tx_proving_capability::TxProvingCapability;
-use crate::state::wallet::address::KeyType;
 use crate::state::wallet::address::ReceivingAddress;
 use crate::state::wallet::change_policy::ChangePolicy;
 use crate::state::wallet::transaction_input::TxInput;
@@ -46,12 +45,6 @@ pub const CONSOLIDATION_FEE_SP: NativeCurrencyAmount =
 /// consolidation.
 pub const NUM_CONFIRMATIONS_REQUIRED_FOR_CONSOLIDATION: usize = 10;
 
-/// Derivation index of the Generation key that receives consolidated funds
-/// when no address is given. Index 0 is the key every wallet derives from the
-/// seed, including the mobile wallet, so the funds stay visible everywhere
-/// the seed is used. No wallet counter is advanced.
-pub const CONSOLIDATION_KEY_INDEX: u64 = 0;
-
 /// Inputs of transactions this wallet sent within this many recent blocks are
 /// not selected, also when those transactions are no longer in the mempool.
 pub(crate) const NUM_RECENT_BLOCKS_EXCLUDED: usize = 3;
@@ -70,9 +63,9 @@ impl TransactionInitiator {
     /// spends at most [`legacy_era_max_num_inputs`] inputs instead of
     /// `num_inputs`, and is refused with [`ConsolidationError::LegacyEra`]
     /// once the fork is too close. The single output goes to
-    /// `consolidation_address` if set, else to this wallet's Generation key at
-    /// [`CONSOLIDATION_KEY_INDEX`], and is always announced on-chain so that it
-    /// can be recovered from the seed.
+    /// `consolidation_address` if set, else to this wallet's next unused
+    /// viewing address key, and is always announced on-chain so that the
+    /// wallet finds it by scanning.
     ///
     /// Returns the number of inputs consumed by the consolidating transaction.
     pub async fn consolidate(
@@ -167,14 +160,17 @@ impl TransactionInitiator {
             })?;
 
         let receiving_address = match consolidation_address {
-            Some(address) => address,
-            None => self
-                .global_state_lock
-                .lock_guard()
-                .await
-                .wallet_state
-                .nth_spending_key(KeyType::Generation, CONSOLIDATION_KEY_INDEX)
-                .to_address(),
+            Some(addr) => addr,
+            None => {
+                let mut state = self.global_state_lock.lock_guard_mut().await;
+
+                state
+                    .wallet_state
+                    .next_unused_viewing_address_key()
+                    .await
+                    .to_address()
+                    .into()
+            }
         };
 
         // Announce the output on-chain even when it is owned by this wallet,
@@ -370,6 +366,7 @@ mod tests {
     use crate::state::mempool::mempool_event::AddReason;
     use crate::state::mempool::upgrade_priority::UpgradePriority;
     use crate::state::wallet::address::generation_address::GenerationReceivingAddress;
+    use crate::state::wallet::address::KeyType;
     use crate::state::wallet::wallet_entropy::WalletEntropy;
     use crate::tests::shared::blocks::make_mock_block;
     use crate::tests::shared::globalstate::mock_genesis_global_state;
@@ -508,6 +505,11 @@ mod tests {
         assert!(old_enough.len() >= 2, "need at least two old UTXOs");
         let spendable_before = spendable_aocl_indices(&alice).await;
         let amounts_before = spendable_amounts(&alice).await;
+        let viewing_key_counter_before = alice
+            .lock_guard()
+            .await
+            .wallet_state
+            .spending_key_counter(KeyType::ViewingAddress);
 
         let num_inputs = 2;
         assert_eq!(
@@ -534,16 +536,33 @@ mod tests {
             .collect_vec();
         assert_eq!(old_enough[..num_inputs].to_vec(), spent);
 
-        // The output goes to this wallet's Generation key at the fixed index,
-        // and is found by scanning the announcement with that key alone, as a
-        // wallet restored from the seed does.
-        let key = alice
+        // The output goes to the viewing address key that was the wallet's
+        // next unused one, which is used up by that. It is found by scanning
+        // the announcement with that key alone.
+        let key = {
+            let state = alice.lock_guard().await;
+            assert_eq!(
+                viewing_key_counter_before + 1,
+                state
+                    .wallet_state
+                    .spending_key_counter(KeyType::ViewingAddress)
+            );
+            state
+                .wallet_state
+                .nth_spending_key(KeyType::ViewingAddress, viewing_key_counter_before)
+        };
+        let found = key.scan_for_announced_utxos(&tx.kernel);
+        assert_eq!(1, found.len());
+
+        // The wallet itself finds it too, when it scans the transaction.
+        let found_by_wallet = alice
             .lock_guard()
             .await
             .wallet_state
-            .nth_spending_key(KeyType::Generation, CONSOLIDATION_KEY_INDEX);
-        let found = key.scan_for_announced_utxos(&tx.kernel);
-        assert_eq!(1, found.len());
+            .scan_for_utxos_announced_to_known_keys(&tx.kernel, BlockHeight::genesis())
+            .collect_vec();
+        assert_eq!(1, found_by_wallet.len());
+        assert_eq!(found[0].utxo, found_by_wallet[0].utxo);
         assert!(tx.kernel.outputs.contains(&found[0].addition_record()));
         let total: NativeCurrencyAmount = old_enough[..num_inputs]
             .iter()
@@ -606,6 +625,11 @@ mod tests {
         let alice = alice_with_mined_blocks(12, TxProvingCapability::SingleProof).await;
         let address: ReceivingAddress =
             GenerationReceivingAddress::derive_from_seed(random()).into();
+        let viewing_key_counter_before = alice
+            .lock_guard()
+            .await
+            .wallet_state
+            .spending_key_counter(KeyType::ViewingAddress);
 
         assert_eq!(
             2,
@@ -616,14 +640,20 @@ mod tests {
         assert_eq!(1, tx.kernel.outputs.len());
         assert_eq!(1, tx.kernel.announcements.len());
 
-        let found_by_own_keys = alice
-            .lock_guard()
-            .await
+        // The output is not this wallet's, and no key of this wallet is used
+        // up for it.
+        let state = alice.lock_guard().await;
+        let found_by_own_keys = state
             .wallet_state
-            .get_known_spending_keys(KeyType::Generation)
-            .flat_map(|key| key.scan_for_announced_utxos(&tx.kernel))
+            .scan_for_utxos_announced_to_known_keys(&tx.kernel, BlockHeight::genesis())
             .count();
         assert_eq!(0, found_by_own_keys);
+        assert_eq!(
+            viewing_key_counter_before,
+            state
+                .wallet_state
+                .spending_key_counter(KeyType::ViewingAddress)
+        );
     }
 
     #[traced_test]

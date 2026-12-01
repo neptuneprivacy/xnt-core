@@ -345,13 +345,13 @@ pub struct Args {
 
     /// Enable automatic consolidation of UTXOs.
     ///
-    /// If this flag is set, then after every new block the node initiates and
-    /// broadcasts a transaction that spends `--num-consolidation-inputs` of the
-    /// oldest UTXOs managed by the wallet, each with at least 10 confirmations,
-    /// to a single output. The output goes to this wallet's Generation address
-    /// at derivation index 0, or else to the given address, and is always
-    /// announced on-chain. Nothing happens while fewer UTXOs qualify, or while
-    /// the node is syncing.
+    /// If this flag is set, then whenever a new block arrives from a peer, the
+    /// node initiates and broadcasts a transaction that spends
+    /// `--num-consolidation-inputs` of the oldest UTXOs managed by the wallet,
+    /// each with at least 10 confirmations, to a single output. The output
+    /// goes to this wallet's next unused viewing address key, or else to the
+    /// given address, and is always announced on-chain. Nothing happens while
+    /// fewer UTXOs qualify, or while the node is syncing.
     ///
     /// The fee is fixed per transaction: 0.005 on nodes that can produce
     /// single proofs, 0.1 on nodes that can only produce proof collections.
